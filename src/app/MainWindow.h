@@ -95,6 +95,28 @@ public:
     // failure -- capturing them on the affected machine is the whole point.
     int runScrubSelfTest(const QString& clipPath);
 
+    // `Trace.exe --perf-selftest=<media> [--perf-out=<file.json>]
+    //            [--perf-seconds=N] [--perf-legs=a,b,c]`: the machine-readable
+    // baseline. Opens the media, drives the SHIPPING actions (the Play action,
+    // the J shuttle, the arrow-key step, a timeline click, a drag released
+    // into playback) and writes one JSON object per run.
+    //
+    // It exists because every playback figure in this repo was read by eye off
+    // a pixel capture of the dev HUD, which no script can diff. The counters
+    // are the HUD's own -- this serialises them, it does not recompute them --
+    // plus the two things the HUD has never had: DISTRIBUTIONS (handler and
+    // tick-period percentiles, which is where run-to-run inconsistency lives
+    // and where a mean reads clean) and TRANSITION latencies (play-start,
+    // seek-then-play, scrub-release-into-play), which no steady-state counter
+    // reaches. Works on video files and image sequences; the legs that do not
+    // apply to a media kind are recorded as skipped rather than omitted.
+    //
+    // Defined in PerfSelfTest.cpp. Exit 6: the media did not open. Exit 0
+    // otherwise -- slow numbers are the report, exactly as with the scrub
+    // selftest, and the comparison script is what decides pass or fail.
+    int runPerfSelfTest(const QString& mediaPath, const QString& outPath,
+                        double playSeconds, const QStringList& legs);
+
 protected:
     void keyPressEvent(QKeyEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
@@ -1287,6 +1309,13 @@ private:
     // Frame budget this tick worked to, published for the handler scope guard,
     // which runs before the local is in scope.
     double tickFrameDurationMs_ = 0.0;
+    // Per-tick handler and delivery-period samples for the run, capped like
+    // cadenceGapsMs_ and for its reason: the HUD prints last/avg/max, and a
+    // max says a slow tick happened without saying whether it was one tick or
+    // one in twenty. --perf-selftest reads these for p50/p95/p99. Reserved
+    // once, so the tick never allocates.
+    std::vector<double> handlerSamplesMs_;
+    std::vector<double> periodSamplesMs_;
     long long handlerSamples_ = 0;
     long long handlerOverBudget_ = 0;
     double maxHandlerMs_ = 0.0;

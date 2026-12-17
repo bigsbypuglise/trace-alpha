@@ -960,6 +960,9 @@ MainWindow::MainWindow() {
             avgPeriodMs_ += (lastPeriodMs_ - avgPeriodMs_) / cn;
             avgOutsideMs_ += (lastOutsideMs_ - avgOutsideMs_) / cn;
             maxPeriodMs_ = std::max(maxPeriodMs_, lastPeriodMs_);
+            if (periodSamplesMs_.size() < kCadenceSampleCap) {
+                periodSamplesMs_.push_back(lastPeriodMs_);
+            }
 
             // DELIVERY, not work. Everything else on this line and the two
             // above measures what the tick DID; these count the times it was
@@ -1072,6 +1075,9 @@ MainWindow::MainWindow() {
                 ++handlerSamples_;
                 if (lastHandlerMs_ > tickFrameDurationMs_) ++handlerOverBudget_;
                 maxHandlerMs_ = std::max(maxHandlerMs_, lastHandlerMs_);
+                if (handlerSamplesMs_.size() < kCadenceSampleCap) {
+                    handlerSamplesMs_.push_back(lastHandlerMs_);
+                }
             }
         });
 
@@ -8265,6 +8271,10 @@ void MainWindow::beginPlaybackTimeline() {
     cadenceLongAt_.clear();
     handlerSamples_ = handlerOverBudget_ = 0;
     maxHandlerMs_ = 0.0;
+    handlerSamplesMs_.clear();
+    periodSamplesMs_.clear();
+    handlerSamplesMs_.reserve(kCadenceSampleCap);
+    periodSamplesMs_.reserve(kCadenceSampleCap);
     // GATE E: invalidate the presentation timeline rather than establishing it
     // here. The first tick sets the epoch, because the period depends on the
     // playback speed and that is read inside the tick.

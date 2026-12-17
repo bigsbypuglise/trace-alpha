@@ -883,6 +883,42 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    // `Trace.exe --perf-selftest=<media> [--perf-out=<json>] [--perf-seconds=N]
+    // [--perf-legs=open,play,...]`: the machine-readable baseline, see
+    // MainWindow::runPerfSelfTest. Like the scrub selftest it needs the full
+    // application and a real desktop, so it is not a CI step.
+    {
+        const QStringList args = app.arguments();
+        QString media, out, legs;
+        double seconds = 6.0;
+        bool wanted = false;
+        for (qsizetype i = 0; i < args.size(); ++i) {
+            const QString& arg = args.at(i);
+            const qsizetype eq = arg.indexOf(QLatin1Char('='));
+            const QString value = eq < 0 ? QString() : arg.mid(eq + 1);
+            if (arg.startsWith(QStringLiteral("--perf-selftest"))) {
+                wanted = true;
+                media = value;
+                if (media.isEmpty() && i + 1 < args.size()) media = args.at(i + 1);
+            } else if (arg.startsWith(QStringLiteral("--perf-out"))) {
+                out = value;
+            } else if (arg.startsWith(QStringLiteral("--perf-seconds"))) {
+                bool ok = false;
+                const double v = value.toDouble(&ok);
+                if (ok && v >= 1.0 && v <= 600.0) seconds = v;
+            } else if (arg.startsWith(QStringLiteral("--perf-legs"))) {
+                legs = value;
+            }
+        }
+        if (wanted) {
+            trace::app::MainWindow win;
+            win.show();
+            return win.runPerfSelfTest(
+                media, out, seconds,
+                legs.split(QLatin1Char(','), Qt::SkipEmptyParts));
+        }
+    }
+
     QIcon appIcon;
     appIcon.addFile(QStringLiteral(":/icons/trace-16.png"));
     appIcon.addFile(QStringLiteral(":/icons/trace-32.png"));
