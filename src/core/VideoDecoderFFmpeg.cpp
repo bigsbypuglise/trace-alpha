@@ -241,6 +241,30 @@ bool seekOvershootReseekEnabled() {
     return on;
 }
 
+// SKIP NON-REFERENCE FRAMES WHILE WALKING TO A TARGET (default ON;
+// TRACE_WALK_SKIP_NONREF=0 decodes every frame of every walk, which is the
+// control and the rollback).
+//
+// An exact seek on long-GOP media lands on the keyframe at-or-before the target
+// and decodes forward to it. Every frame on the way is decoded and thrown away
+// -- except the few nearest the target, which are converted into the frame
+// cache. A frame that NO OTHER FRAME REFERENCES (H.264 nal_ref_idc 0, HEVC
+// sub-layer non-reference pictures) contributes nothing to the frames after
+// it, so not decoding it changes no pixel of the frame that is shown: this is
+// exact, not approximate, and it is the codec's own discard point
+// (AVCodecContext::skip_frame = AVDISCARD_NONREF) rather than anything decided
+// here.
+//
+// It applies ONLY to packets whose own frame is further from the target than
+// the cache-fill window, so the landing frame and every frame the fill would
+// have cached are always decoded. Nothing that was ever displayed or cached is
+// skipped; what goes is work whose output was already being discarded.
+bool walkSkipNonRefEnabled() {
+    static const bool on = qgetenv("TRACE_WALK_SKIP_NONREF") != "0";
+    return on;
+}
+
+// THE NOMINAL RATE FOR A STREAM WHOSE BASE RATE IS NOT ITS FRAME RATE (default
 void seekLogLine(const QString& line) {
     static QFile* f = [] {
         auto* file = new QFile(QDir::tempPath() + "/trace_seeklog.txt");
@@ -1921,6 +1945,27 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
     qint64 cacheConvertNs = 0;
     long long walkFrames = 0;
     long long walkCacheConverts = 0;
+    // Packets sent with the non-reference discard on, and frames that came out
+    // of that zone anyway (the reference frames). Their difference is what the
+    // codec skipped.
+    long long skipEligiblePackets = 0;
+    long long skipZoneFrames = 0;
+    // The index of the frame the seek LANDED on, and whether that frame was
+    // itself what the request delivered (a keyframe landing). With frames being
+    // discarded, "how many came out of the codec" is no longer "how far the
+    // walk went", and lastWalkFrames has a consumer that needs the second: the
+    // shuttle learns keyframe positions as `requested - walked`.
+    long long skipSeekLandedFrame = -1;
+    bool skipKeyframeLandDelivered = false;
+    // Whether to try at all: never on intra-only media (nothing is walked and
+    // every frame is its own reference) and never under hardware decode, whose
+    // frame path this session did not measure with a discard in force.
+    const bool skipNonRef = walkSkipNonRefEnabled() && !metadata_.intraOnly
+                         && impl_->hwPixFmt == AV_PIX_FMT_NONE;
+    perfStats_.walkSkipNonRefEnabled = walkSkipNonRefEnabled();
+    // The early drain is tried ONCE per request. If the frame it produced turns
+    // out not to be deliverable, the request falls back to an ordinary seek and
+    // walk -- which must not take the same shortcut again and fail the same way.
     // Both set below, before the walk runs; read inside decodeUntilTarget.
     bool didSeek = false;
     long long cacheWindow = 0;
@@ -1966,7 +2011,23 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
         perfStats_.lastDetachMs = detachMs;
         perfStats_.lastCtxRebuilds = ctxRebuilds;
         perfStats_.lastConvertCalls = convertCalls;
-        perfStats_.lastWalkFrames = walkFrames;
+        // THE WALK'S LENGTH IS A DISTANCE, NOT A COUNT OF FRAMES THAT CAME OUT.
+        // The two were the same number until non-reference frames could be
+        // discarded; a discarded frame is walked past and never emerges. The
+        // reverse shuttle reads this as an exact keyframe position
+        // (`requested - walked`), so an undercount teaches it a keyframe grid
+        // that does not exist -- the "gop 41 on a GOP of 48" failure, arriving
+        // by a new route. Only when a discard was actually in force on this
+        // request, so with the switch off this is the old expression exactly.
+        long long walked = walkFrames;
+        if (skipEligiblePackets > 0 && skipSeekLandedFrame >= 0
+            && !skipKeyframeLandDelivered && frameIndex > skipSeekLandedFrame) {
+            walked = std::max(walked, frameIndex - skipSeekLandedFrame);
+        }
+        perfStats_.lastWalkFrames = walked;
+        perfStats_.walkNonRefEligible += skipEligiblePackets;
+        perfStats_.walkNonRefSkipped +=
+            std::max<long long>(0, skipEligiblePackets - skipZoneFrames);
         perfStats_.lastWalkCacheConverts = walkCacheConverts;
         perfStats_.lastWalkCacheConvertMs = static_cast<double>(cacheConvertNs) / 1'000'000.0;
 
@@ -2391,6 +2452,7 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
                     // re-seeked and re-showed a stale image.
                     QElapsedTimer drainTimer;
                     drainTimer.start();
+                    impl_->codec->skip_frame = AVDISCARD_DEFAULT;
                     avcodec_send_packet(impl_->codec, nullptr);
                     decodeNs += drainTimer.nsecsElapsed();
                     impl_->inputEofReached = true;
@@ -2400,6 +2462,31 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
                     av_packet_unref(impl_->pkt);
                     continue;
                 } else {
+                    // Decided per PACKET, from the packet's own presentation
+                    // index, and written before every send -- so the discard
+                    // can never outlive the walk that set it: the next packet
+                    // that is near a target, or is ordinary playback, puts it
+                    // back. Under frame threading the value is copied into the
+                    // worker context at submit, so it applies to exactly this
+                    // packet.
+                    //
+                    // Two frames of margin beyond the fill window, because the
+                    // monotonic bump below can move a frame's index up by one
+                    // on degenerate timestamps and a frame the fill expects
+                    // must never be the one that was not decoded.
+                    bool discard = false;
+                    if (skipNonRef && impl_->pkt->pts != AV_NOPTS_VALUE) {
+                        const long long pktFrame = frameFromPts(impl_->pkt->pts);
+                        discard = pktFrame >= 0
+                               && (target - pktFrame) > (std::max<long long>(cacheWindow, 0) + 2);
+                    }
+                    impl_->codec->skip_frame = discard ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+                    if (discard) ++skipEligiblePackets;
+                    // Is this the keyframe a landing will deliver? Decided from
+                    // the PACKET, before anything is spent: the first packet
+                    // after the flush, a keyframe, whose own index is short of
+                    // the target and not below the floor -- the same test the
+                    // delivery makes on the decoded frame further down.
                     QElapsedTimer sendTimer;
                     sendTimer.start();
                     const int sendRes = avcodec_send_packet(impl_->codec, impl_->pkt);
@@ -2520,6 +2607,7 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
                         }
                     }
                     if (decodedFrame < 0) decodedFrame = 0;
+                    skipSeekLandedFrame = decodedFrame;
                 } else {
                     decodedFrame = frameFromPts(pts);
                     if (decodedFrame < 0) decodedFrame = 0;
@@ -2565,12 +2653,17 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
                     perfStats_.previewApproximate = true;
                     perfStats_.previewTargetFrame = target;
                     perfStats_.previewDisplayedFrame = decodedFrame;
+                    skipKeyframeLandDelivered = true;
                     pushReverseCache(outFrame);
                     return WalkResult::Produced;
                 }
 
                 if (decodedFrame < target) {
                     ++walkFrames;
+                    if (skipNonRef
+                        && (target - decodedFrame) > (std::max<long long>(cacheWindow, 0) + 2)) {
+                        ++skipZoneFrames;
+                    }
                     // Cache frames near the target for reverse stepping —
                     // but never during Scrub: previews are half-res and the
                     // extra conversions would drag scrub latency down.

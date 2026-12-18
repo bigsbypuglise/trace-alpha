@@ -452,6 +452,8 @@ int MainWindow::runPerfSelfTest(const QString& mediaPath, const QString& outPath
                 round3(static_cast<double>(hudPerf_.cacheBytes) / (1024.0 * 1024.0));
             st["overshoot_reseeks"] = static_cast<qint64>(hudPerf_.seekOvershootReseeks);
             st["recov"] = static_cast<qint64>(hudPerf_.recoveredDecodeFailures);
+            st["nonref_eligible"] = static_cast<qint64>(hudPerf_.walkNonRefEligible);
+            st["nonref_skipped"] = static_cast<qint64>(hudPerf_.walkNonRefSkipped);
         } else {
             st["seq_cache_hits"] = static_cast<qint64>(seqCacheHits_);
             st["seq_cache_misses"] = static_cast<qint64>(seqCacheMisses_);
@@ -759,6 +761,14 @@ int MainWindow::runPerfSelfTest(const QString& mediaPath, const QString& outPath
             }
             o["latency_ms"] = distribution(lat);
             o["ui_block_ms"] = distribution(call);
+            if (isVideo()) {
+                captureDecoderTelemetry();
+                o["seeks"] = static_cast<qint64>(hudPerf_.seekSamples);
+                o["nonref_eligible"] = static_cast<qint64>(hudPerf_.walkNonRefEligible);
+                o["nonref_skipped"] = static_cast<qint64>(hudPerf_.walkNonRefSkipped);
+                o["nonref_skip"] = hudPerf_.walkSkipNonRefEnabled;
+                o["overshoot_reseeks"] = static_cast<qint64>(hudPerf_.seekOvershootReseeks);
+            }
             o["mismatches"] = static_cast<qint64>(mismatches);
             o["timeouts"] = static_cast<qint64>(timeouts);
             o["each"] = each;

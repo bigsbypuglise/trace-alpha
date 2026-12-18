@@ -297,6 +297,25 @@ struct VideoPerfStats {
     // It should stay 0; anything above it is a file worth looking at.
     long long seekOvershootReseeks = 0;
     long long seekOvershootUnresolved = 0;
+
+    // NON-REFERENCE FRAMES NOT DECODED ON THE WAY TO A TARGET (see
+    // walkSkipNonRefEnabled() in the .cpp). `eligible` counts packets sent
+    // while the walk was far enough from its target that their frames would be
+    // neither shown nor cached; `skipped` is how many of those the codec
+    // actually declined to decode -- eligible packets minus the frames that
+    // still came out, which are the reference frames. Both read 0 on a file
+    // with no non-reference frames at all, which is the honest answer there
+    // and is why `eligible` is reported beside it: 0 of 0 and 0 of 500 are
+    // different facts.
+    long long walkNonRefEligible = 0;
+    long long walkNonRefSkipped = 0;
+    bool walkSkipNonRefEnabled = true;
+
+    // FORWARD KEYFRAME HOPS during a sampled drag (see the needSeek decision in
+    // decodeFrameAt). `taken`: the container index put a keyframe clearly ahead
+    // of the decoder, so the step was allowed to seek to it. `declined`: it did
+    // not, and the step walked forward instead -- the same frames the unsampled
+    // drag would have decoded, minus the ones not presented.
     // Whether the re-seek is in force at all (TRACE_SEEK_OVERSHOOT_RESEEK=0
     // restores the clamp). Reported because without it the two counters above
     // read 0/0 both when nothing overshot and when the mechanism that would
