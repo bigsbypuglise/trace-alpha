@@ -202,6 +202,14 @@ pushed Loop and the timeline 76px right. **`TRACE_VOLUME_FLYOUT=0` selects the i
 slider exactly as it shipped; `TRACE_VOLUME_SLIDER=0` still removes volume altogether.**
 The HUD's audio line reads `vol N% (flyout)` or `(inline)`.
 
+- **SIGNED OFF AND MERGED TO `main` (owner, 2026-12-18: "new volume control feel good ...
+  lets lock in both").** What was accepted is the flyout's FEEL as built: open on hover,
+  the 1.5s collapse, the wheel not opening it. So those are settled behaviour rather than
+  defaults, and changing one reopens an owner decision. The physical panel (5120x1440 @
+  239.999Hz, no Parsec display) was the active path when the sign-off arrived; the session
+  did not record where the owner sat while testing. **NOT covered by it, because it was
+  not on the build he tested: the unbuilt blur, keyboard level control, touch, and any
+  scale factor but 100%.**
 - **The package's README says "volume isn't shipped yet". It had shipped since August.**
   What was unbuilt was this layout. The first reading of the request filed 1a as source
   art only, on that sentence; the owner corrected it. **A delivery's notes describe what
@@ -244,8 +252,8 @@ The HUD's audio line reads `vol N% (flyout)` or `(inline)`.
   `TRACE_VOLUME_FLYOUT=0` itself) reads the August figures to the digit; UIA Volume proxy
   on the panel's exact rect while open.
 - **Not done**: keyboard control of the level (there never was one), touch (reasoned,
-  no hardware), any scale factor but 100% (the harness refuses), and the owner's feel
-  test — whether opening on hover is too eager beside Play, and whether 1.5s is right.
+  no hardware), and any scale factor but 100% (the harness refuses). The owner's feel
+  test is DONE and passed — see the sign-off at the top of this block.
 
 **THE 2026-08-20 TESTER TRIAGE: FULLSCREEN ALIASING DIAGNOSED (nothing built), THE VOLUME
 SLIDER SHIPPED BEHIND `TRACE_VOLUME_SLIDER`, AND THE SPEED-MENU CHECKMARK FIXED.** Three
@@ -2757,7 +2765,8 @@ are unchanged, so `src/main.cpp` did not move. **v1 stays in `assets/branding/ap
 for rollback AND IS STILL THE HOME OF THE macOS FILES** (`trace.icns`, `png/macos`) — the
 v2 package is Windows-only. The untouched delivery is
 `assets/source/trace-app-icon-v2/trace-app-icon-v2.zip`. Rollback is those two files
-pointed back.
+pointed back. **ACCEPTED AND MERGED TO `main` (owner, 2026-12-18: "new icon looks good
+lets lock in both").** It is one commit, `cb07970`, so it still reverts on its own.
 
 - **`verify_trace_assets.py --app-icon` FOLLOWS THE FOLDER `trace.rc` NAMES NOW.** It
   hard-coded `branding/app-icon`, so with v2 shipping it would have gone on passing a

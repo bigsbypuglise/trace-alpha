@@ -213,6 +213,10 @@ Against a control built from the same base without the flyout:
 - **Any scale factor but 100%.** Every rect is snapped and derived from the
   scale, like the rest of the strip, and the harness refuses to run at another
   DPI rather than aim wrong. Unmeasured.
-- **A feel test.** Hover timing, whether opening on hover is too eager next to
-  Play, and whether 1.5 s is the right wait are the owner's hand to judge.
+## Owner sign-off (2026-12-18)
+
+The feel test is done and passed: *"new volume control feel good ... lets lock in
+both"*. Open on hover, the 1.5 s collapse and the wheel not opening the panel are
+therefore settled behaviour. The sign-off covers the build as tested, so it does
+not cover the four items above, none of which were in it.
 
