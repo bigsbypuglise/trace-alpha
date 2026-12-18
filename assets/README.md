@@ -18,7 +18,9 @@ assets/
 │   └── common/         empty — volume, share, inspector, zoom, rotate and loop
 │                       arrive here when those features are real
 ├── source/
-│   └── original-design-package/    the complete untouched export
+│   ├── original-design-package/    the complete untouched export
+│   └── windows11-redesign/volume-1a/  the vertical volume flyout's delivery
+│                       (glyphs, spec, two reference renders), untouched
 └── README.md
 ```
 

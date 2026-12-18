@@ -144,6 +144,12 @@ public:
         overlayModel_.setPicturelessMediaOpen(open);
         update();
     }
+    // The volume flyout's two host routes, through the widget for the same
+    // reason: Escape closes an open flyout (true when it did, so the caller
+    // knows the key is spent), and Windows' transparency-effects setting
+    // chooses the flyout panel's translucent or solid fill.
+    bool closeVolumeFlyout() { return overlayModel_.closeVolumeFlyout(); }
+    void setOverlayTransparencyEffects(bool on) { overlayModel_.setTransparencyEffects(on); }
     // How much of the viewer's TOP EDGE the transient top chrome covers, in
     // logical pixels (UI redesign roadmap step 7). Held here in LOGICAL units
     // and converted at paint time, because the model wants device pixels and the

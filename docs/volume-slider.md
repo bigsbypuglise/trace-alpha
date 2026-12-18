@@ -1,5 +1,11 @@
 # The inline volume slider — record (2026-08-20)
 
+> **SUPERSEDED AS THE DEFAULT, 2026-12-18.** The vertical flyout (design option
+> 1a, `docs/volume-flyout-1a.md`) is the volume control that ships. Everything
+> below still describes real, shipped code: it is what `TRACE_VOLUME_FLYOUT=0`
+> selects, and the semantics it records (gain not clock, drag-to-zero, restore,
+> persistence) are shared by both controls and unchanged.
+
 Owner decision on tester feedback, **reversing UI redesign roadmap step 5's decision 2**
 ("a MUTE BUTTON, and NO volume slider") — recorded as the owner deciding again with tester
 evidence, not as drift. The design is the designer's **option 1b**, delivered as

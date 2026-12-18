@@ -193,6 +193,68 @@ fault model, 0 at the 240Hz default with the thumb within 19px of the hand** (th
 window). Regression: `scrubbar.ps1` full-pool PASS on the fixed binary, `delta 0` everywhere —
 the change touches two read hooks and no decode, landing or scrub-chain path.
 
+**THE VOLUME CONTROL IS THE VERTICAL FLYOUT AS OF 2026-12-18 (designer option 1a, owner
+decision; branch `ui/volume-flyout-1a`; record `docs/volume-flyout-1a.md` — read it before
+touching the volume control).** Hovering the speaker opens a 38x118 panel ABOVE it with the
+level as a number, a vertical track and a thumb; **nothing on the strip moves**, which is
+the practical difference from the inline slider (option 1b, 2026-08-20), whose opening
+pushed Loop and the timeline 76px right. **`TRACE_VOLUME_FLYOUT=0` selects the inline
+slider exactly as it shipped; `TRACE_VOLUME_SLIDER=0` still removes volume altogether.**
+The HUD's audio line reads `vol N% (flyout)` or `(inline)`.
+
+- **SIGNED OFF AND MERGED TO `main` (owner, 2026-12-18: "new volume control feel good ...
+  lets lock in both").** What was accepted is the flyout's FEEL as built: open on hover,
+  the 1.5s collapse, the wheel not opening it. So those are settled behaviour rather than
+  defaults, and changing one reopens an owner decision. The physical panel (5120x1440 @
+  239.999Hz, no Parsec display) was the active path when the sign-off arrived; the session
+  did not record where the owner sat while testing. **NOT covered by it, because it was
+  not on the build he tested: the unbuilt blur, keyboard level control, touch, and any
+  scale factor but 100%.**
+- **The package's README says "volume isn't shipped yet". It had shipped since August.**
+  What was unbuilt was this layout. The first reading of the request filed 1a as source
+  art only, on that sentence; the owner corrected it. **A delivery's notes describe what
+  the designer believed, not the tree.**
+- **THE SLIDER IS DRAWN IN CODE; only the three speaker glyphs are loaded.** The speaker
+  now shows the LEVEL (`volume` above 50, `volume-low` 1-50, `volume-muted` at 0 or muted),
+  so `volume-low` joined the `.qrc` (33 -> 35 embedded files, no verifier edit) and
+  `volume-open` stays embedded only because the inline rollback draws it. The panel is
+  atlas cells: corner slices plus a band TILED 1:1, ten digit cells (a level is three
+  source rects, so dragging re-rasterises and uploads nothing), the timeline's own track
+  cells turned on end, and a thumb with its shadow baked in.
+- **THE 20px ACRYLIC BLUR IS NOT BUILT AND MUST NOT BE RE-PROPOSED AS A SMALL JOB.** No
+  Windows backdrop reaches the client area and a DWM backdrop blurs the desktop, not the
+  video (step 10); the painted blur was removed 2026-08-19 as the worst combination with a
+  translucent fill. The panel is the README's fill at its own 0.88 alpha, unblurred, and
+  its solid fallback when Windows transparency effects are off (the top strip's own
+  registry read, passed through `TopChrome::windowsTransparencyEffectsOn()`). A real blur
+  is a second render pass in each renderer.
+- **Behaviour, each line measured by `scripts/measure/volumeflyout.ps1` on both
+  renderers, fifteen of fifteen**: opens on ENTERING the speaker (not on every move, or
+  Escape under a parked pointer would reopen it); the wheel changes the level WITHOUT
+  opening it; a click on the speaker mutes, because a mouse has always hovered first — a
+  press with no hover before it opens instead; closes 1.5s after the pointer LEAVES (the
+  countdown starts at the leave, flyout only), on Escape, or on a click elsewhere, which
+  still does what it would have done. **Escape is two routes**: windowed it reaches
+  `keyPressEvent`; in fullscreen `exitFullscreenAction_` consumes it first, so that
+  action's handler closes an open flyout before it leaves fullscreen.
+- **The drag is quantised to whole percent**, because the readout prints an integer and
+  the host's "zero reads as muted" test is on the fraction.
+- **Measured**: against the designer's own 65% render, mean channel delta **1.31**;
+  across renderers the open flyout is **0 px, max delta 0** with the pointer away. With
+  the pointer on the speaker 38-44 px differ at delta 1 inside the glyph — the hover
+  brighten, pre-existing (12 px on the build without the flyout). **The first cut
+  STRETCHED a two-row sample of the panel's middle and read 98 px at delta 1 down the
+  border column** — the strip background's lesson a third time: "identical rows" is true
+  of the source and says nothing about two samplers.
+- **Regression flat**: `scrubbar.ps1` PASS 22 files / 88 legs / `delta 0`; 4K H.264
+  cadence 100.0% x2 with `0 of 119` against the control's 100.0% x2; `overlay.ps1` all
+  legs both renderers; `transitions.ps1` 25 of 25; `volumeslider.ps1` (now sets
+  `TRACE_VOLUME_FLYOUT=0` itself) reads the August figures to the digit; UIA Volume proxy
+  on the panel's exact rect while open.
+- **Not done**: keyboard control of the level (there never was one), touch (reasoned,
+  no hardware), and any scale factor but 100% (the harness refuses). The owner's feel
+  test is DONE and passed — see the sign-off at the top of this block.
+
 **THE 2026-08-20 TESTER TRIAGE: FULLSCREEN ALIASING DIAGNOSED (nothing built), THE VOLUME
 SLIDER SHIPPED BEHIND `TRACE_VOLUME_SLIDER`, AND THE SPEED-MENU CHECKMARK FIXED.** Three
 tester-driven items, three records: `docs/fullscreen-aliasing-investigation.md`,
@@ -2703,7 +2765,8 @@ are unchanged, so `src/main.cpp` did not move. **v1 stays in `assets/branding/ap
 for rollback AND IS STILL THE HOME OF THE macOS FILES** (`trace.icns`, `png/macos`) — the
 v2 package is Windows-only. The untouched delivery is
 `assets/source/trace-app-icon-v2/trace-app-icon-v2.zip`. Rollback is those two files
-pointed back.
+pointed back. **ACCEPTED AND MERGED TO `main` (owner, 2026-12-18: "new icon looks good
+lets lock in both").** It is one commit, `cb07970`, so it still reverts on its own.
 
 - **`verify_trace_assets.py --app-icon` FOLLOWS THE FOLDER `trace.rc` NAMES NOW.** It
   hard-coded `branding/app-icon`, so with v2 shipping it would have gone on passing a
@@ -6570,6 +6633,11 @@ raster and therefore keeps the one byte-identical cross-backend surface usable a
 instrument (measured at 0.25: 0 of 1,035,504 px differ, max channel delta 0);
 `TRACE_MARK_ANIM_LOG=1` prints ticks/s, rebuild cost and phase every 5s. Record in
 `docs/mark-idle-animation.md`),
+**`TRACE_VOLUME_FLYOUT=0`** (2026-12-18: the inline volume slider beside the speaker
+(option 1b) instead of the vertical flyout above it (1a), exactly as it shipped in August
+— layout, glyphs, wheel behaviour, timing. Default is the flyout. Read the HUD's
+`vol N% (flyout|inline)` rather than the command line. Record in
+`docs/volume-flyout-1a.md`),
 **`TRACE_VOLUME_SLIDER=0`** (2026-08-20: no inline volume slider — the step 5 mute-only
 button exactly, in layout, hit regions, glyphs, proxy count, wheel behaviour and the HUD
 line. The owner-required rollback for the volume slider; default on. Record in

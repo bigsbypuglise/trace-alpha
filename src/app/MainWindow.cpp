@@ -1833,6 +1833,10 @@ void MainWindow::setupUi() {
         // OverlayModel::setTopInset: with no media the strip is held up, so that
         // is the one state where the difference is permanently on screen.
         viewer_->setChromeTopInsetLogical(trace::ui::TopChrome::stripHeightLogical());
+        // The volume flyout's panel follows the same Windows setting the strip
+        // does; seeded here and kept live from WM_SETTINGCHANGE below.
+        viewer_->setOverlayTransparencyEffects(
+            trace::ui::TopChrome::windowsTransparencyEffectsOn());
     }
 
     // Dev diagnostics HUD sits below the transport. It carries the perf
@@ -2161,7 +2165,14 @@ void MainWindow::setupSharedActions() {
     exitFullscreenAction_ = new QAction(tr("Exit Fullscreen"), this);
     exitFullscreenAction_->setShortcut(QKeySequence(Qt::Key_Escape));
     exitFullscreenAction_->setEnabled(false);
-    connect(exitFullscreenAction_, &QAction::triggered, this, &MainWindow::toggleFullscreen);
+    // Escape closes an open volume flyout FIRST and leaves fullscreen only
+    // when there was none: this action's shortcut is consumed before
+    // keyPressEvent is reached, so in fullscreen this is the only place the
+    // flyout could see the key.
+    connect(exitFullscreenAction_, &QAction::triggered, this, [this]() {
+        if (viewer_ && viewer_->closeVolumeFlyout()) return;
+        toggleFullscreen();
+    });
     addAction(exitFullscreenAction_);
 
     // Clear Recent Files (spec phase 11). Created here rather than inside
@@ -6467,6 +6478,9 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr
             // responds to itself.
             case WM_SETTINGCHANGE:
                 if (topChrome_) topChrome_->onSystemAppearanceChanged();
+                if (viewer_)
+                    viewer_->setOverlayTransparencyEffects(
+                        trace::ui::TopChrome::windowsTransparencyEffectsOn());
                 break;
             default: break;
         }
@@ -10951,9 +10965,16 @@ void MainWindow::refreshHud(const QString& action) {
                     .arg(QString("%1%2")
                              .arg(audioStats.muted ? " MUTED" : "")
                              .arg(trace::render::OverlayModel::volumeSliderEnabled()
-                                      ? QString(" vol %1%")
+                                      // WHICH control, beside the level: the
+                                      // flyout is chosen by a knob, and a knob
+                                      // whose state cannot be read back off the
+                                      // running build is one a null result
+                                      // cannot be trusted from.
+                                      ? QString(" vol %1% (%2)")
                                             .arg(static_cast<int>(
                                                 std::lround(volumeFraction_ * 100.0)))
+                                            .arg(trace::render::OverlayModel::volumeFlyoutEnabled()
+                                                     ? "flyout" : "inline")
                                       : QString()))
                     .arg(audioClockStalled_ ? "STALLED"
                          : audioClockPriming_ ? "PRIMING"
@@ -11418,6 +11439,13 @@ bool MainWindow::dispatchShortcutKey(QKeyEvent* event) {
 }
 
 void MainWindow::keyPressEvent(QKeyEvent* event) {
+    // Windowed, Escape is bound to nothing (the exit-fullscreen action is
+    // disabled and a disabled QAction declines its shortcut), so it arrives
+    // here -- and closes the volume flyout if one is open.
+    if (event->key() == Qt::Key_Escape && viewer_ && viewer_->closeVolumeFlyout()) {
+        event->accept();
+        return;
+    }
     if (dispatchShortcutKey(event)) return;
     QMainWindow::keyPressEvent(event);
 }

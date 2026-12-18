@@ -102,6 +102,19 @@
     <file alias="volume-open-24.png">../assets/interface/common/volume-open-24.png</file>
     <file alias="volume-open-48.png">../assets/interface/common/volume-open-48.png</file>
 
+    <!-- The vertical volume flyout (design option 1a, 2026-12-18), which is the
+         default volume control now; the inline slider above stays selectable
+         with TRACE_VOLUME_FLYOUT=0, which is why volume-open is still embedded.
+         The flyout shows the LEVEL on the speaker: volume above 50, volume-low
+         for 1 to 50, volume-muted for muted or 0. volume-low arrives with it;
+         volume and volume-muted were re-copied from the same package (same
+         paths as before, re-exported). The untouched delivery is
+         assets/source/windows11-redesign/volume-1a/. The flyout itself (panel,
+         track, thumb, readout) is drawn in code and ships no PNG; its two
+         reference renders stay in source/ and are for matching only. -->
+    <file alias="volume-low-24.png">../assets/interface/common/volume-low-24.png</file>
+    <file alias="volume-low-48.png">../assets/interface/common/volume-low-48.png</file>
+
     <!-- Loop, the design package's own master. It sat in source/ from the
          2026-08-17 swap because the strip had no loop button, which was the
          "artwork follows behaviour" rule holding; the button arrived at UI

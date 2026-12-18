@@ -13,6 +13,7 @@
 #include <QPainterPath>
 #include <QPen>
 #include <QPixmap>
+#include <QRadialGradient>
 #include <QtGlobal>
 
 #include <QElapsedTimer>
@@ -135,6 +136,45 @@ constexpr int kVolumeCollapseMs = 1500;
 // common player convention; the fraction is the UI's, and the host owns the
 // perceptual mapping onto the sink.
 constexpr double kVolumeWheelStep = 0.05;
+
+// THE VERTICAL VOLUME FLYOUT (design option 1a, 2026-12-18; owner decision to
+// build it, superseding the inline slider above as the default). Every number
+// is the package's README (assets/source/windows11-redesign/volume-1a) or was
+// measured off its own reference render, flyout-65pct@1x.png, where the README
+// leaves a term implicit:
+//
+//   panel 38 x 118, radius 8, fill rgba(24,24,28,0.88), 1px border white 0.10,
+//   bottom edge 10px above the strip, centred on the speaker button;
+//   1px border + 12px padding top and bottom; the readout's line box is 13px
+//   (reference rows 13..25) and the track starts 8px below it (row 34) and ends
+//   at row 105, i.e. 12px of padding inside the bottom border;
+//   track 4px wide, radius 2, white 0.22, filled in the accent from the bottom;
+//   thumb a 12px white circle with `0 1px 4px rgba(0,0,0,0.55)` under it, its
+//   CENTRE on the level -- the reference at 65% has it at row 58.9 of a track
+//   spanning 34..105, so the centre travels the whole track and the thumb
+//   overhangs each end by its radius, inside the padding.
+//
+// THE ONE THING NOT BUILT IS THE 20px ACRYLIC BLUR. This project has measured
+// that no Windows backdrop reaches the client area and that a DWM backdrop
+// blurs the desktop, not the video (roadmap step 10); the painted blur that
+// stood in for it was removed on 2026-08-19 as the worst combination with a
+// translucent fill. So the panel is the README's fill at its own alpha with
+// the video showing through unblurred, and the README's solid fallback when
+// Windows transparency effects are off.
+constexpr double kFlyoutWidthLogical = 38.0;
+constexpr double kFlyoutHeightLogical = 118.0;
+constexpr double kFlyoutRadiusLogical = 8.0;
+constexpr double kFlyoutGapLogical = 10.0;
+constexpr double kFlyoutPadLogical = 12.0;
+constexpr double kFlyoutReadoutLogical = 13.0;
+constexpr double kFlyoutReadoutGapLogical = 8.0;
+constexpr double kFlyoutTextLogical = 10.5;
+constexpr double kFlyoutThumbLogical = 12.0;
+// The thumb cell's margin: the shadow's 1px drop plus its ~5px falloff.
+constexpr double kFlyoutShadowLogical = 6.0;
+// Height of the panel's top and bottom slices: the 8px corner plus margin, so
+// the stretched middle never touches a curved row.
+constexpr double kFlyoutCapLogical = 10.0;
 
 // THE ACCENT, AND IT IS THE ONLY PLACE COLOUR APPEARS IN THE TRANSPORT.
 // `#5AC8E8` from HANDOFF.md, applied to the played portion of the track and to
@@ -452,6 +492,17 @@ bool OverlayModel::volumeSliderEnabled() {
     return on;
 }
 
+// The vertical flyout (option 1a) is the default volume control as of
+// 2026-12-18. =0 restores the inline slider (option 1b) exactly -- layout,
+// glyphs, wheel behaviour and proxy geometry -- so the two can be compared on
+// one binary and the change taken back without a rebuild. False whenever the
+// volume control is off altogether, so no caller has to ask both.
+bool OverlayModel::volumeFlyoutEnabled() {
+    static const bool on = volumeSliderEnabled()
+                        && qgetenv("TRACE_VOLUME_FLYOUT") != QByteArray("0");
+    return on;
+}
+
 // DEFAULT ON as of 2026-08-21 (owner decision, after judging it on screen).
 // The PNG renditions and the paintIcon route for the mark left with that
 // decision -- artwork follows behaviour -- so `0` can no longer mean "draw the
@@ -577,7 +628,7 @@ OverlayModel::OverlayModel() {
 
     // Reserve once. The draw path must not allocate, and the quad count is
     // fixed by the design rather than by the media.
-    quads_.reserve(24);
+    quads_.reserve(64);
 
     // The construction-time state (no picture, host presumed visible) is a
     // valid run state, and nothing else fires until an EDGE arrives.
@@ -603,6 +654,16 @@ void OverlayModel::setHostVisibleActive(bool visibleActive) {
     if (visibleActive == hostVisibleActive_) return;
     hostVisibleActive_ = visibleActive;
     syncMarkAnimation();
+}
+
+// Only the flyout's panel reads this, and it is baked into an atlas cell, so
+// the whole cost of the setting changing is one atlas rebuild on the next
+// paint.
+void OverlayModel::setTransparencyEffects(bool on) {
+    if (on == transparencyEffects_) return;
+    transparencyEffects_ = on;
+    atlasDirty_ = true;
+    if (hooks_.requestRepaint) hooks_.requestRepaint();
 }
 
 OverlayModel::~OverlayModel() = default;
@@ -691,7 +752,7 @@ void OverlayModel::layout() {
     // the timeline's middle, which is what "in the transport row itself" costs
     // and why the elision below already handles the narrow-window case. The
     // rect is the DRAWN 4px track; the hit band is volumeHitRect().
-    if (volumeSliderEnabled() && volumeExpanded_) {
+    if (volumeSliderEnabled() && !volumeFlyoutEnabled() && volumeExpanded_) {
         const double volW = snap(kVolumeSliderLogical * s);
         const double volH = std::max(1.0, snap(kTrackLogical * s));
         dVolume_ = QRectF(snap(x), snap(cy - volH / 2.0), volW, volH);
@@ -760,6 +821,36 @@ void OverlayModel::layout() {
     const double trackH = std::max(1.0, snap(kTrackLogical * s));
     dTrack_ = QRectF(snap(tx), snap(cy - trackH / 2.0), std::max(trackMin, tw), trackH);
 
+    // THE VOLUME FLYOUT's rects (option 1a), laid out whether or not it is
+    // open: opening it moves nothing, so there is nothing to re-lay then. It
+    // hangs off the speaker button's centre and the strip's top edge, and
+    // every term is snapped for the reason every other rect here is.
+    dFlyout_ = dFlyoutTrack_ = dFlyoutReadout_ = QRectF();
+    if (volumeFlyoutEnabled()) {
+        const double fw = snap(kFlyoutWidthLogical * s);
+        const double fh = snap(kFlyoutHeightLogical * s);
+        const double fx = snap(dMute_.center().x() - fw / 2.0);
+        const double fy = snap(top - snap(kFlyoutGapLogical * s) - fh);
+        // A surface too short to hold it gets no flyout rather than one that
+        // starts above the window; expandVolume() declines on the empty rect.
+        if (fy >= 0.0) {
+            const double border = std::max(1.0, snap(1.0 * s));
+            const double inset = border + snap(kFlyoutPadLogical * s);
+            const double readoutH = snap(kFlyoutReadoutLogical * s);
+            const double trackW = std::max(1.0, snap(kTrackLogical * s));
+            const double trackTop = fy + inset + readoutH + snap(kFlyoutReadoutGapLogical * s);
+            const double trackBottom = fy + fh - inset;
+            dFlyout_ = QRectF(fx, fy, fw, fh);
+            // One pixel above the padding line. Measured, not designed: the
+            // reference's digits ink rows 15..22 of the panel, and this font
+            // centred in a box at 13..25 inks 16..23 -- two text rasterisers
+            // disagreeing about where a line box puts its glyphs.
+            dFlyoutReadout_ = QRectF(fx, fy + inset - snap(1.0 * s), fw, readoutH);
+            dFlyoutTrack_ = QRectF(snap(fx + (fw - trackW) / 2.0), trackTop, trackW,
+                                   std::max(1.0, trackBottom - trackTop));
+        }
+    }
+
     // Last, so it is bumped only once every rect above is settled. See
     // layoutRevision() for who reads it and what went wrong without it.
     ++layoutRevision_;
@@ -823,6 +914,11 @@ QRectF OverlayModel::trackHitRect() const {
 // ends. Empty while collapsed, which is what makes Region::Volume unreachable
 // then.
 QRectF OverlayModel::volumeHitRect() const {
+    // The flyout: the whole panel while it is open, nothing while it is not.
+    // The panel rather than the track, because the panel is what responds --
+    // a press anywhere on it is consumed, and the hover that holds it open is
+    // the panel's.
+    if (volumeFlyoutEnabled()) return volumeExpanded_ ? dFlyout_ : QRectF();
     if (dVolume_.isEmpty()) return QRectF();
     const double half = std::max(0.0, (dStrip_.height() - dVolume_.height()) / 2.0);
     const double thumbHalf = snapTo(kVolumeThumbLogical * dpr_) / 2.0;
@@ -831,12 +927,18 @@ QRectF OverlayModel::volumeHitRect() const {
 
 void OverlayModel::expandVolume() {
     if (!enabled_ || !volumeSliderEnabled()) return;
+    const bool flyout = volumeFlyoutEnabled();
+    if (flyout && dFlyout_.isEmpty()) return;  // no room for it on this surface
     if (!volumeExpanded_) {
         volumeExpanded_ = true;
-        // A real layout change, not a paint effect: Loop and the timeline move
-        // over, layoutRevision_ bumps, and the accessibility proxies re-sync
-        // from the same rects -- the phase 14 mechanism doing its job.
-        layout();
+        // Inline: a real layout change, not a paint effect -- Loop and the
+        // timeline move over, layoutRevision_ bumps, and the accessibility
+        // proxies re-sync from the same rects, the phase 14 mechanism doing
+        // its job. Flyout: nothing on the strip moves, so only the revision
+        // is bumped -- the Volume proxy's rect went from empty to the panel
+        // and that is the one thing a consumer has to re-read.
+        if (flyout) ++layoutRevision_;
+        else layout();
         if (hooks_.requestRepaint) hooks_.requestRepaint();
     }
     volumeCollapseTimer_.start();
@@ -850,11 +952,26 @@ void OverlayModel::collapseVolume() {
     volumeExpanded_ = false;
     if (hover_ == Region::Volume) hover_ = Region::None;
     if (pressed_ == Region::Volume) pressed_ = Region::None;
-    layout();
+    if (volumeFlyoutEnabled()) ++layoutRevision_;
+    else layout();
     if (hooks_.requestRepaint) hooks_.requestRepaint();
 }
 
-double OverlayModel::volumeFractionAt(int x) const {
+bool OverlayModel::closeVolumeFlyout() {
+    if (!volumeFlyoutOpen()) return false;
+    collapseVolume();
+    return true;
+}
+
+double OverlayModel::volumeFractionAt(int x, int y) const {
+    if (volumeFlyoutEnabled()) {
+        // Up the track, bottom is zero. QUANTISED TO WHOLE PERCENT, because the
+        // flyout prints the level as an integer: an unquantised drag could
+        // leave 0.4% playing under a readout of "0" and a muted glyph, and the
+        // host's own "zero reads as muted" test is on the fraction.
+        const double f = (dFlyoutTrack_.bottom() - y) / std::max(1.0, dFlyoutTrack_.height());
+        return std::clamp(std::round(f * 100.0) / 100.0, 0.0, 1.0);
+    }
     return std::clamp((x - dVolume_.left()) / std::max(1.0, dVolume_.width()), 0.0, 1.0);
 }
 
@@ -871,7 +988,43 @@ void OverlayModel::rebuildAtlas() {
     // second rect tracking the first to a sub-pixel as it travels.
     const double ring = snapTo(kThumbRingLogical * s);
     const double thumbCell = thumbPx_ + 2.0 * ring;
-    const double rowH = std::max({play, util, thumbCell});
+
+    // THE FLYOUT'S CELL SIZES (option 1a), worked out before the atlas is
+    // sized so it is wide and tall enough for them.
+    const bool flyout = volumeFlyoutEnabled() && !dFlyout_.isEmpty();
+    const double flyW = flyout ? dFlyout_.width() : 0.0;
+    const double flyCap = flyout
+        ? std::min(snapTo(kFlyoutCapLogical * s), std::floor(dFlyout_.height() / 2.0)) : 0.0;
+    // Two corner slices and a band of identical rows between them. The band is
+    // as tall as the icon row already is, so it costs the atlas nothing, and
+    // the panel's middle is TILED from it 1:1 rather than stretched -- see
+    // buildFrame.
+    const double flyBandH = flyout
+        ? std::max(4.0, std::floor(std::max(play, util) - 2.0 * flyCap)) : 0.0;
+    const double flyMiniH = flyout ? 2.0 * flyCap + flyBandH : 0.0;
+    const double flyDot = std::max(1.0, snapTo(kFlyoutThumbLogical * s));
+    const double flyShadow = snapTo(kFlyoutShadowLogical * s);
+    const double flyThumbCell = flyout ? flyDot + 2.0 * flyShadow : 0.0;
+    // The readout's digits: the application font at the README's 10.5px, with
+    // tabular figures so every digit has one advance and a number is laid out
+    // by multiplying.
+    QFont digitFont;
+    digitFont.setPixelSize(
+        std::max(1, static_cast<int>(std::lround(kFlyoutTextLogical * s))));
+#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
+    digitFont.setFeature(QFont::Tag("tnum"), 1);
+#endif
+    double digitW = 0.0;
+    if (flyout) {
+        const QFontMetrics digitFm(digitFont);
+        for (int d = 0; d < 10; ++d)
+            digitW = std::max(digitW, static_cast<double>(
+                                          digitFm.horizontalAdvance(QChar(u'0' + d))));
+        digitW = std::max(1.0, std::ceil(digitW));
+    }
+    const double digitH = flyout ? dFlyoutReadout_.height() : 0.0;
+
+    const double rowH = std::max({play, util, thumbCell, flyMiniH, flyThumbCell, digitH});
 
     // THE STRIP CELL IS THE FULL WIDTH OF THE STRIP, AND THE FIRST CUT WAS A
     // NARROW COLUMN STRETCHED ACROSS IT. Measured, both backends, over the
@@ -901,7 +1054,10 @@ void OverlayModel::rebuildAtlas() {
     // is why the count is spelled out.
     const int atlasW = static_cast<int>(std::ceil(std::max(
         kStripCellW,
-        play * 4 + util * 14 + thumbCell * 2 + 32 + 64 + 4 * 22)));
+        play * 4 + util * 14 + thumbCell * 2 + 32 + 64 + 4 * 22
+            // The flyout's cells: the low glyph and the active plate (present
+            // in both volume modes), then the panel, its thumb and ten digits.
+            + util * 2 + 8 + flyW + flyThumbCell + 10 * (digitW + 4) + 8)));
     const int atlasH = static_cast<int>(std::ceil(stripH + rowH + 16));
     if (atlasW <= 0 || atlasH <= 0) return;
 
@@ -1100,6 +1256,110 @@ void OverlayModel::rebuildAtlas() {
     plateCell(aPlateUtilPressed_, util, 41);   // 0.16
     plateCell(aPlatePlay_, play, 26);
     plateCell(aPlatePlayPressed_, play, 41);
+
+    // ---- the volume flyout's cells (option 1a) ------------------------------
+    // The level-1..50 glyph. Its cell exists in both volume modes for the
+    // reason volume-open's does: an atlas cell is generated art, and the
+    // artwork-follows-behaviour rule is about the .qrc entry, which arrived
+    // with the flyout.
+    util3(aVolumeLow_, "volume-low");
+    // The speaker's plate while its flyout is open: the README's
+    // rgba(255,255,255,0.08), radius 6, baked like the hover plates.
+    plateCell(aPlateUtilActive_, util, 20);
+    aFlyTop_ = aFlyMidSample_ = aFlyBottom_ = aFlyThumb_ = QRectF();
+    for (QRectF& d : aDigit_) d = QRectF();
+    if (flyout) {
+        // THE PANEL, AS SLICES OF ONE SMALL RASTER. A full-size cell would
+        // make the atlas -- which is as wide as the window -- 118px taller
+        // for one 38px-wide control. The corners are sliced 1:1; between them
+        // every row is the same (fill, with the border at each end), and that
+        // band is TILED down the panel 1:1.
+        //
+        // THE FIRST CUT STRETCHED A TWO-ROW SAMPLE OF THE BAND, on the
+        // reasoning that identical rows leave two samplers nothing to
+        // reconstruct differently. Measured over the empty state, both
+        // backends: 98 pixels at max channel delta 1, exactly the band's
+        // right-hand border column for its whole height. That is the strip
+        // background's lesson a third time (12,511 px at delta 3, then 3,594
+        // at delta 2): the argument is true of the SOURCE and says nothing
+        // about the samplers. Every cell is drawn at the size it was
+        // rasterised, and this one is no exception.
+        const double border = std::max(1.0, snapTo(1.0 * s));
+        const double corner = snapTo(kFlyoutRadiusLogical * s);
+        const QRectF mini(x, row, flyW, flyMiniH);
+        // The README's two fills: translucent, and its "solid #14161A ~96%"
+        // for when Windows transparency effects are off.
+        const QColor fill = transparencyEffects_ ? QColor(24, 24, 28, 224)
+                                                 : QColor(20, 22, 26, 245);
+        QPainterPath outer;
+        outer.addRoundedRect(mini, corner, corner);
+        p.fillPath(outer, fill);
+        // The border sits INSIDE the panel's own edge, over the fill, which is
+        // what the reference's edge pixel (49,49,54 at alpha 227) is.
+        const double half = border / 2.0;
+        QPainterPath edge;
+        edge.addRoundedRect(mini.adjusted(half, half, -half, -half),
+                            std::max(0.0, corner - half), std::max(0.0, corner - half));
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor(255, 255, 255, 26), border));  // 0.10
+        p.drawPath(edge);
+        p.setPen(Qt::NoPen);
+        aFlyTop_ = QRectF(mini.left(), mini.top(), flyW, flyCap);
+        aFlyBottom_ = QRectF(mini.left(), mini.bottom() - flyCap, flyW, flyCap);
+        aFlyMidSample_ = QRectF(mini.left(), mini.top() + flyCap, flyW, flyBandH);
+        x += flyW + 4;
+
+        // THE THUMB, with its shadow in the cell so it travels as one 1:1
+        // blit. `0 1px 4px rgba(0,0,0,0.55)` is a blurred disc, which QPainter
+        // has no primitive for; the falloff here is the reference's own, read
+        // off the accent rows directly below its thumb -- 0.28, 0.19, 0.11,
+        // 0.05, 0.02 at 0..4px beyond the shadow's edge.
+        aFlyThumb_ = QRectF(x, row, flyThumbCell, flyThumbCell);
+        {
+            const QPointF c = aFlyThumb_.center();
+            const double r = flyDot / 2.0;
+            const QPointF sc(c.x(), c.y() + snapTo(1.0 * s));
+            const double reach = r + 5.0 * s;
+            QRadialGradient g(sc, reach);
+            const auto stop = [&](double beyond, int alpha) {
+                g.setColorAt(std::min(1.0, (r + beyond * s) / reach), QColor(0, 0, 0, alpha));
+            };
+            g.setColorAt(0.0, QColor(0, 0, 0, 71));
+            stop(0.0, 71);
+            stop(1.0, 48);
+            stop(2.0, 28);
+            stop(3.0, 13);
+            stop(4.0, 5);
+            stop(5.0, 0);
+            p.setBrush(g);
+            p.drawEllipse(sc, reach, reach);
+            p.setBrush(QColor(255, 255, 255));
+            p.drawEllipse(c, r, r);
+        }
+        x += flyThumbCell + 4;
+
+        // THE READOUT'S TEN DIGITS, rgba(255,255,255,0.85) baked in. A level
+        // is three source rects at most, so dragging the slider re-rasterises
+        // nothing and uploads nothing -- which a sixth text image, rebuilt on
+        // every percent, would have done on both backends.
+        p.setFont(digitFont);
+        p.setRenderHint(QPainter::TextAntialiasing, true);
+        p.setPen(QColor(255, 255, 255, 217));
+        for (int d = 0; d < 10; ++d) {
+            aDigit_[d] = QRectF(x, row, digitW, digitH);
+            p.drawText(aDigit_[d], Qt::AlignCenter, QString(QChar(u'0' + d)));
+            x += digitW + 4;
+        }
+        p.setPen(Qt::NoPen);
+    }
+    // Undercounting the row's width clips the LAST cell without a word; this
+    // is the word. A warning, not an assert -- the same choice the mnemonic
+    // check makes.
+    if (x > atlasW) {
+        fprintf(stderr, "[overlay] atlas icon row is %.0fpx wide in a %dpx atlas -- "
+                        "the last cells are clipped\n", x, atlasW);
+        fflush(stderr);
+    }
 
     p.end();
 
@@ -1573,10 +1833,29 @@ const std::vector<OverlayQuad>& OverlayModel::buildFrame(QSize surfacePixels) {
     const bool volSlider = volumeSliderEnabled();
     const double volFrac = (volSlider && hooks_.volumeFraction)
         ? std::clamp(hooks_.volumeFraction(), 0.0, 1.0) : 1.0;
-    const QRectF& muteCell = (muted || (volSlider && volFrac <= 0.0005))
+    //
+    // THE FLYOUT (option 1a) HAS THREE LEVEL STATES INSTEAD: muted or 0, then
+    // `volume-low` for 1..50 and `volume` above 50 -- its README's own split,
+    // taken on the same whole percent the readout prints so the glyph and the
+    // number cannot disagree at a boundary. There is no "open" glyph in that
+    // design; an open flyout is shown by the plate behind the speaker.
+    const bool flyoutMode = volSlider && volumeFlyoutEnabled();
+    const int volPct = std::clamp(static_cast<int>(std::lround(volFrac * 100.0)), 0, 100);
+    const QRectF& muteCell = (muted || (volSlider && volFrac <= 0.0005)
+                              || (flyoutMode && volPct == 0))
         ? aVolumeMuted_
-        : ((volSlider && volumeExpanded_) ? aVolumeOpen_ : aVolume_);
-    control(dMute_, muteCell, Region::Mute);
+        : flyoutMode ? (volPct <= 50 ? aVolumeLow_ : aVolume_)
+                     : ((volSlider && volumeExpanded_) ? aVolumeOpen_ : aVolume_);
+    if (flyoutMode && volumeExpanded_ && pressed_ != Region::Mute) {
+        // The README's "active background" -- white 0.08 -- in place of the
+        // hover plate rather than under it: the pointer is over the button
+        // most of the time the flyout is open, and the two stacked would be a
+        // third, unspecified brightness.
+        push(dMute_, aPlateUtilActive_, a, 1.0f, OverlayQuad::Source::Atlas);
+        push(dMute_, muteCell, a, hoverBoost(Region::Mute), OverlayQuad::Source::Atlas);
+    } else {
+        control(dMute_, muteCell, Region::Mute);
+    }
     // LOOP IS THE ONE CONTROL WHOSE STATE IS NOT A SECOND GLYPH, because the
     // package ships ONE loop glyph where it ships a volume/volume-muted pair.
     // On is drawn at the accent; off is the same neutral ink as its neighbours.
@@ -1711,6 +1990,75 @@ const std::vector<OverlayQuad>& OverlayModel::buildFrame(QSize surfacePixels) {
              aVolumeThumb_, a, 1.0f, OverlayQuad::Source::Atlas);
     }
 
+    // THE VOLUME FLYOUT (option 1a), while open. Above the strip, so it
+    // overlaps nothing drawn here and its place in the order is free. Every
+    // quad is an atlas cell: the panel's three slices, up to three digits, the
+    // timeline's own track cells turned on end, and the thumb.
+    if (flyoutMode && volumeExpanded_ && !dFlyout_.isEmpty() && !aFlyTop_.isEmpty()) {
+        const auto cell = [&](const QRectF& dst, const QRectF& src) {
+            push(dst, src, a, 1.0f, OverlayQuad::Source::Atlas);
+        };
+        const double cap = aFlyTop_.height();
+        cell(QRectF(dFlyout_.left(), dFlyout_.top(), dFlyout_.width(), cap), aFlyTop_);
+        // The middle, tiled from the band in 1:1 pieces; the last piece takes
+        // only as many rows as are left.
+        const double midBottom = dFlyout_.bottom() - cap;
+        for (double y = dFlyout_.top() + cap; y < midBottom - 0.5;) {
+            const double rows = std::min(aFlyMidSample_.height(), midBottom - y);
+            cell(QRectF(dFlyout_.left(), y, dFlyout_.width(), rows),
+                 QRectF(aFlyMidSample_.left(), aFlyMidSample_.top(),
+                        aFlyMidSample_.width(), rows));
+            y += rows;
+        }
+        cell(QRectF(dFlyout_.left(), dFlyout_.bottom() - cap, dFlyout_.width(), cap),
+             aFlyBottom_);
+
+        // The readout: the level as a whole percent, centred on the panel.
+        // Tabular digits, so the string's width is its digit count times one
+        // advance and nothing is measured per frame.
+        int digits[3];
+        int count = 0;
+        if (volPct >= 100) digits[count++] = volPct / 100;
+        if (volPct >= 10) digits[count++] = (volPct / 10) % 10;
+        digits[count++] = volPct % 10;
+        const double dw = aDigit_[0].width();
+        const double dx = snapTo(dFlyoutReadout_.center().x() - count * dw / 2.0);
+        for (int i = 0; i < count; ++i)
+            cell(QRectF(dx + i * dw, dFlyoutReadout_.top(), dw, aDigit_[0].height()),
+                 aDigit_[digits[i]]);
+
+        // The track: the timeline's base cap circle sliced top and bottom
+        // instead of left and right, and its white-0.22 patch between. The cap
+        // cell's diameter is the timeline's 4px base height and the flyout's
+        // track is 4px wide by the same expression, so the caps are 1:1.
+        const QRectF& t = dFlyoutTrack_;
+        const double r = std::min(aTrackCapBg_.height() / 2.0, t.height() / 2.0);
+        cell(QRectF(t.left(), t.top(), t.width(), r),
+             QRectF(aTrackCapBg_.left(), aTrackCapBg_.top(), aTrackCapBg_.width(), r));
+        cell(QRectF(t.left(), t.bottom() - r, t.width(), r),
+             QRectF(aTrackCapBg_.left(), aTrackCapBg_.bottom() - r, aTrackCapBg_.width(), r));
+        if (t.height() > 2.0 * r)
+            cell(QRectF(t.left(), t.top() + r, t.width(), t.height() - 2.0 * r),
+                 aTrackBgSample_);
+
+        // The fill, in the accent, from the thumb's centre down to the rounded
+        // bottom end -- square where it meets the thumb, as on the timeline.
+        const double thumbCy = snapTo(t.bottom() - t.height() * volFrac);
+        const double fillH = t.bottom() - thumbCy;
+        if (fillH > 0.0) {
+            const double fr = std::min(r, fillH);
+            cell(QRectF(t.left(), t.bottom() - fr, t.width(), fr),
+                 QRectF(aTrackCapAccent_.left(), aTrackCapAccent_.bottom() - fr,
+                        aTrackCapAccent_.width(), fr));
+            if (fillH > fr)
+                cell(QRectF(t.left(), thumbCy, t.width(), fillH - fr), aAccentSample_);
+        }
+        cell(QRectF(snapTo(t.center().x() - aFlyThumb_.width() / 2.0),
+                    snapTo(thumbCy - aFlyThumb_.height() / 2.0),
+                    aFlyThumb_.width(), aFlyThumb_.height()),
+             aFlyThumb_);
+    }
+
     // The two readouts, each half of one image. Skipped when layout() elided
     // them on a narrow strip, and when there is no media to have a position in.
     if (!readout_.isNull() && readoutPx_ > 0.0) {
@@ -1755,6 +2103,9 @@ const std::vector<OverlayQuad>& OverlayModel::buildFrame(QSize surfacePixels) {
 
 OverlayModel::Region OverlayModel::regionAt(int x, int y) const {
     const QPointF p(x, y);
+    // The open flyout first: it is the only control off the strip, and its
+    // panel must win any point inside it.
+    if (volumeFlyoutOpen() && dFlyout_.contains(p)) return Region::Volume;
     if (dPlay_.contains(p)) return Region::PlayPause;
     if (dRewind_.contains(p)) return Region::Rewind;
     if (dFfwd_.contains(p)) return Region::FastForward;
@@ -1848,7 +2199,7 @@ bool OverlayModel::onMouseMove(int x, int y) {
         return true;
     }
     if (draggingVolume_) {
-        if (hooks_.setVolumeFraction) hooks_.setVolumeFraction(volumeFractionAt(x));
+        if (hooks_.setVolumeFraction) hooks_.setVolumeFraction(volumeFractionAt(x, y));
         volumeCollapseTimer_.start();
         if (hooks_.requestRepaint) hooks_.requestRepaint();
         return true;
@@ -1860,7 +2211,21 @@ bool OverlayModel::onMouseMove(int x, int y) {
     // re-lays the strip, so it goes through expandVolume() -- which also
     // restarts the idle collapse -- and hovering the slider itself keeps it
     // alive the same way.
-    if (hover_ == Region::Mute || hover_ == Region::Volume) expandVolume();
+    //
+    // The flyout opens on ENTERING the speaker, not on every move over it:
+    // Escape closes it with the pointer still parked on the button, and a
+    // one-pixel tremor must not bring it straight back. Once open, any move
+    // over the button or the panel keeps it alive, as inline.
+    if (hover_ == Region::Mute || hover_ == Region::Volume) {
+        if (!volumeFlyoutEnabled() || volumeExpanded_ || was != hover_) expandVolume();
+    } else if (volumeFlyoutOpen() && (was == Region::Mute || was == Region::Volume)) {
+        // "Closes about 1.5 s after the pointer LEAVES the button and flyout":
+        // the countdown starts at the leave. Without this it would be whatever
+        // was left of a timer last restarted by the final move over the
+        // button, anywhere from nothing to the whole interval. Flyout only --
+        // the inline slider's timing is the rollback and stays as it was.
+        volumeCollapseTimer_.start();
+    }
     if (was != hover_ && hooks_.requestRepaint) hooks_.requestRepaint();
     return hover_ != Region::None;
 }
@@ -1875,9 +2240,21 @@ bool OverlayModel::onMouseDown(int x, int y) {
         reveal("mousedown");
         if (wasVisible) {
             const Region r = regionAt(x, y);
+            // "Click outside" closes the flyout (its README), and the press
+            // then does whatever it would have done: the flyout is not modal,
+            // so pressing Play with it open plays AND closes it.
+            if (volumeFlyoutOpen() && r != Region::Mute && r != Region::Volume)
+                collapseVolume();
             if (r != Region::None) {
                 pressed_ = r;
-                if (r == Region::Volume) {
+                // On the flyout a press is a drag only from the track's band
+                // down; a press on the readout is consumed and does nothing,
+                // because the number is a label and not part of the slider.
+                const bool onVolumeTrack = r == Region::Volume
+                    && (!volumeFlyoutEnabled()
+                        || y >= dFlyoutTrack_.top()
+                                - snapTo(kFlyoutThumbLogical * dpr_) / 2.0 - 2.0);
+                if (onVolumeTrack) {
                     // The volume drag. Its OWN routing, never setScrubbing: a
                     // press here sets a level, and must not touch the slider
                     // that owns the scrub state machine. The dragging edge goes
@@ -1887,7 +2264,7 @@ bool OverlayModel::onMouseDown(int x, int y) {
                     volumeCollapseTimer_.start();
                     if (hooks_.setVolumeDragging) hooks_.setVolumeDragging(true);
                     if (hooks_.setVolumeFraction)
-                        hooks_.setVolumeFraction(volumeFractionAt(x));
+                        hooks_.setVolumeFraction(volumeFractionAt(x, y));
                 }
                 if (r == Region::Timeline) {
                     draggingTimeline_ = true;
@@ -1973,7 +2350,18 @@ bool OverlayModel::onMouseUp(int x, int y) {
             // host already owns -- two exact seeks and a mute toggle -- so the
             // overlay still issues no command of its own and still holds no
             // playback state that could drift.
-            case Region::Mute:        if (hooks_.toggleMute) hooks_.toggleMute(); break;
+            // With the flyout: "click (or hover) the speaker to open ...
+            // clicking the speaker while it is open mutes". A mouse reaches
+            // the button by hovering, so the flyout is already open and the
+            // click mutes, as it always did; the open-on-click half is for a
+            // press that arrives with no hover before it (touch, or the
+            // flyout just closed with Escape under a parked pointer).
+            case Region::Mute:
+                if (volumeFlyoutEnabled() && !volumeExpanded_ && !dFlyout_.isEmpty())
+                    expandVolume();
+                else if (hooks_.toggleMute)
+                    hooks_.toggleMute();
+                break;
             case Region::Loop:        if (hooks_.toggleLoop) hooks_.toggleLoop(); break;
             // The SAME action the double-click and F11 run, which is why this
             // needs no new hook: toggleFullscreen has been in this struct since
@@ -2043,7 +2431,11 @@ bool OverlayModel::onWheel(int x, int y, double steps) {
     const Region r = regionAt(x, y);
     if (r != Region::Mute && r != Region::Volume) return false;
     reveal("wheel-volume");
-    expandVolume();
+    // Inline: the wheel slides the slider out. Flyout: "the scroll wheel over
+    // the button also adjusts the volume WITHOUT opening the slider" -- so it
+    // never opens one, and only keeps an already-open one alive.
+    if (!volumeFlyoutEnabled()) expandVolume();
+    else if (volumeExpanded_) volumeCollapseTimer_.start();
     if (hooks_.volumeFraction && hooks_.setVolumeFraction) {
         const double f = std::clamp(hooks_.volumeFraction() + steps * kVolumeWheelStep,
                                     0.0, 1.0);
@@ -2061,6 +2453,7 @@ void OverlayModel::onMouseLeave() {
     if (hover_ == Region::None && pressed_ == Region::None) return;
     hover_ = Region::None;
     if (!draggingTimeline_ && !draggingVolume_) pressed_ = Region::None;
+    if (volumeFlyoutOpen()) volumeCollapseTimer_.start();  // the leave, as in onMouseMove
     autoHideTimer_.start();
     if (hooks_.requestRepaint) hooks_.requestRepaint();
 }
