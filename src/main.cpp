@@ -884,13 +884,17 @@ int main(int argc, char* argv[]) {
     }
 
     // `Trace.exe --perf-selftest=<media> [--perf-out=<json>] [--perf-seconds=N]
-    // [--perf-legs=open,play,...]`: the machine-readable baseline, see
+    // [--perf-legs=open,play,...]` -- or `--perf-legs=soak
+    // --perf-soak-minutes=N [--perf-soak-media=a|b|c]` for the long-session
+    // leg: the machine-readable baseline, see
     // MainWindow::runPerfSelfTest. Like the scrub selftest it needs the full
     // application and a real desktop, so it is not a CI step.
     {
         const QStringList args = app.arguments();
         QString media, out, legs;
         double seconds = 6.0;
+        double soakMinutes = 0.0;
+        QStringList soakMedia;
         bool wanted = false;
         for (qsizetype i = 0; i < args.size(); ++i) {
             const QString& arg = args.at(i);
@@ -908,6 +912,13 @@ int main(int argc, char* argv[]) {
                 if (ok && v >= 1.0 && v <= 600.0) seconds = v;
             } else if (arg.startsWith(QStringLiteral("--perf-legs"))) {
                 legs = value;
+            } else if (arg.startsWith(QStringLiteral("--perf-soak-minutes"))) {
+                bool ok = false;
+                const double v = value.toDouble(&ok);
+                if (ok && v > 0.0 && v <= 720.0) soakMinutes = v;
+            } else if (arg.startsWith(QStringLiteral("--perf-soak-media"))) {
+                // '|' separates paths: it cannot occur in a Windows file name.
+                soakMedia = value.split(QLatin1Char('|'), Qt::SkipEmptyParts);
             }
         }
         if (wanted) {
@@ -915,7 +926,8 @@ int main(int argc, char* argv[]) {
             win.show();
             return win.runPerfSelfTest(
                 media, out, seconds,
-                legs.split(QLatin1Char(','), Qt::SkipEmptyParts));
+                legs.split(QLatin1Char(','), Qt::SkipEmptyParts),
+                soakMinutes, soakMedia);
         }
     }
 

@@ -115,8 +115,16 @@ public:
     // Defined in PerfSelfTest.cpp. Exit 6: the media did not open. Exit 0
     // otherwise -- slow numbers are the report, exactly as with the scrub
     // selftest, and the comparison script is what decides pass or fail.
+    //
+    // `legs` naming `soak` runs the LONG-SESSION leg instead of the measured
+    // ones: one process, `soakMinutes` of open / play / seek / step / drag /
+    // shuttle / open-while-playing cycled over `mediaPath` and `soakMedia`,
+    // with the process's memory, handles and threads sampled every cycle. It
+    // is never part of a default run -- it answers "does a session stay
+    // bounded and correct", which no per-leg figure can.
     int runPerfSelfTest(const QString& mediaPath, const QString& outPath,
-                        double playSeconds, const QStringList& legs);
+                        double playSeconds, const QStringList& legs,
+                        double soakMinutes = 0.0, const QStringList& soakMedia = {});
 
 protected:
     void keyPressEvent(QKeyEvent* event) override;

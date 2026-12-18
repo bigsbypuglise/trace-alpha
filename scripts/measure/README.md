@@ -46,6 +46,151 @@ $clip = $h264
 `restart.ps1` finds the exe at `build\app\Release\Trace.exe` relative to the
 repo; pass `-Exe` to point elsewhere.
 
+## The performance matrix: one command, one result file, one verdict
+
+Added 2026-12 for the performance initiative (`docs/perf-initiative-report.md`).
+Three scripts and one selftest:
+
+```powershell
+# 1. run the matrix (every row of perf-manifest.json), write ONE json
+.\scripts\measure\perfmatrix.ps1 -Set quick -Out C:\tw_perf\run.json            # 15 files, ~20 min
+.\scripts\measure\perfmatrix.ps1 -Set full -Reps 3 -Out C:\tw_perf\base.json    # 49 files
+.\scripts\measure\perfmatrix.ps1 -Set full -Cold -Out C:\tw_perf\cold.json      # evicts each file first
+
+# 2. read it
+.\scripts\measure\perfshow.ps1 -In C:\tw_perf\run.json
+
+# 3. compare two of them -- exit 0 pass, 1 regression, 2 not comparable
+.\scripts\measure\perfcompare.ps1 -Base C:\tw_perf\base.json -New C:\tw_perf\run.json
+```
+
+`perfmatrix.ps1` launches `Trace.exe --perf-selftest=<media>` and, for video,
+`Trace.exe --scrub-selftest=<media>` once per row and rep, serialised, against a
+scratch settings file, and merges what they wrote. Nothing in it reads pixels or
+resolves a window, so the tooltip and foreground traps below cannot void it. It
+refuses to start while another Trace is running.
+
+**What `--perf-selftest` measures**, each as a leg of the JSON (`--perf-legs=a,b`
+picks a subset, `--perf-seconds=N` sets the play window, default 6):
+
+| leg | what it does | read first |
+|---|---|---|
+| `open` | three opens of the file | `first_paint_ms` (open call to first frame on screen) |
+| `play` | Play from frame 0 for N seconds | `pct_realtime`, `gap_ms` p95/p99/max, `gap_long_at`, `handler_ms`, `drop_frames` |
+| `reverse` | click to 80%, reverse 1x | `pct_realtime`, `shuttle_starve` |
+| `seek` | 12 timeline clicks at fixed fractions | `latency_ms` (press to exact frame on screen), `mismatches`, `timeouts` |
+| `step` | +12 / -12 from the middle | `fwd_ms`, `back_ms`, `returned_to_origin` |
+| `seekplay` | click far away, then Play | `handler_first_ms`, `drop_frames`, `gap_first_second_max_ms` |
+| `stepbackplay` | click, step back 3, then Play | the same -- this is the "Play after stepping" case |
+| `scrubplay` | Play, drag, release | `resumed`, the same start figures |
+
+`gap_ms` is present-to-present, so it is the cadence the picture actually had;
+`period_ms` is handler entry to handler entry (delivery) and `handler_ms` is the
+work. A long `period` beside a short `handler` means the tick was not called.
+
+**Controls are part of the method, not an extra.** Every behaviour switch added
+by the initiative is an environment variable, so an A/B is one binary run twice:
+
+```powershell
+.\scripts\measure\perfmatrix.ps1 -Only h264_4k_24,iphone_hevc_4k_0516 -Out on.json
+.\scripts\measure\perfmatrix.ps1 -Only h264_4k_24,iphone_hevc_4k_0516 -Out off.json `
+    -Env @{ TRACE_ASYNC_PLAYSTART = '0' }
+.\scripts\measure\perfcompare.ps1 -Base off.json -New on.json -Show all
+```
+
+The env is stamped into the result file, and `perfcompare.ps1` prints both
+sides' env so a comparison of a configuration with itself is visible as one.
+
+**Four things about reading the numbers.**
+
+- **Cadence figures are only valid on the physical panel.** The display is
+  recorded in the file; `perfcompare.ps1` exits 2 when the two files were taken
+  on different displays or one is cold and the other warm.
+- **Take the base with `-Reps 3`.** The comparison's noise floor is the base
+  file's own spread across reps; with one rep only the fixed tolerances stand
+  between a noisy metric and a false regression, and the script says so.
+- **`-Cold` evicts each file from the OS cache** (it opens the file unbuffered,
+  which drops its cached pages; the script self-checks that a re-read got slower
+  before trusting it). Without it the first pass after a reboot is cold and
+  every later one warm, and a cold first pass reads roughly half the warm rate
+  on the EXR sequences.
+- **It is not the exactness check.** The seek and step legs assert that the
+  frame the decoder says it delivered is the frame asked for, which is the
+  decoder's own accounting. `mp4matrix.ps1` reads the frame number out of the
+  picture and is the check that can catch the decoder being wrong about itself;
+  `scrubbar.ps1` is the scrub pass/fail bar. Run all three before calling a
+  change regression-free.
+
+**The switches the initiative added.** Each one is the control for its own
+change; "default" is what ships.
+
+| variable | default | set it to get |
+|---|---|---|
+| `TRACE_ASYNC_PLAYSTART=0` | on | Play starts the clock at once and pays any seek inside the first tick |
+| `TRACE_AV_LOCK=0` | on | hold / skip a frame on audio-clock rounding instead of steering the tick grid |
+| `TRACE_AV_PRIME_HOLD_MS=250` | 0 | wait (up to N ms) for the audio device before the first frame, so picture and sound start together |
+| `TRACE_WALK_SKIP_NONREF=0` | on | decode every frame on the way to a seek target |
+| `TRACE_FPS_AVG_FALLBACK=0` | on | always trust the container's base rate, even when it is 2x the real rate |
+| `TRACE_SCRUB_GOP_SAMPLE_FWD=1` | **off** | forward keyframe hops on long-GOP drags (measured bistable; see the report) |
+| `TRACE_KF_LAND_DRAIN=0` | on | no drain after a hopped keyframe (only matters with the switch above) |
+| `TRACE_SEQ_READAHEAD=0` | on | image-sequence frames load synchronously on the UI thread |
+| `TRACE_SEQ_READAHEAD_WORKERS=N` | 2 | reader threads (1..8) |
+| `TRACE_SEQ_READAHEAD_MB=N` | 512 | byte budget for frames held ahead |
+| `TRACE_SEQ_READAHEAD_DEPTH=N` | 6 | how many frames ahead playback asks for |
+
+### The long-session leg
+
+```powershell
+$m = 'C:\media\a.mp4'; $more = 'C:\media\b.mov|C:\media\seq\frame_0000.exr'
+Start-Process -Wait build\app\Release\Trace.exe -ArgumentList `
+    "--perf-selftest=`"$m`"", '--perf-legs=soak', '--perf-soak-minutes=35', `
+    "--perf-soak-media=`"$more`"", '--perf-out=C:\tw_perf\soak.json'
+```
+
+One process, N minutes, cycling open / play / click-during-play / six seeks /
+twelve steps / a drag with two reversals under one press / a shuttle each way /
+**opening the next file while the current one is still playing**, over every
+file named (`|` separates paths). It samples private bytes, working set, video
+memory, handles and threads once per file per cycle and counts every landing
+that timed out or showed a different frame from the one asked for. Read
+`private_mb_quartile_medians` (the first quartile is caches filling; a leak is
+the later ones climbing), `handles` and `threads` first-to-last, and `faults`.
+It is never part of a default run, and nothing in it is a pacing figure, so it
+is valid on any display.
+
+### `mp4matrix.ps1` on a small desktop
+
+`-HudOff -Maximize` (2026-12). The burn-in reader derives the plate's width from
+its measured height, so it needs the plate large; and the plate must start at
+the capture's left edge. With the dev HUD shown on a 1024x768 desktop the viewer
+pillarboxes and every leg reads "no plate row found" on a correct build; at the
+default window size the cells are ~40px and a two-pixel error in the plate's
+height refuses 13 legs of 17. `-HudOff -Maximize` reads all 17. The capture is
+the exact client rectangle now rather than the window rectangle less a guessed
+border. None of this changes what is compared: the number still comes out of the
+picture.
+
+`transitions.ps1 -Maximize` exists for the same desktop: the section-4 window is
+too narrow there for the docked bar's groove to reach the 300px the control scan
+needs, and all 25 cases report "groove or controls not located" -- which is a
+statement about the display, never about the build.
+
+### Image sequences: the reader on vs off, and across a pass change
+
+```powershell
+.\scripts\measure\seqstep.ps1 -Clip $exr -EnvA @() -EnvB @('TRACE_SEQ_READAHEAD=0') `
+    -LabelA 'readahead ON' -LabelB 'readahead OFF'
+.\scripts\measure\seqstep.ps1 -Clip $exr -Steps 1 -PassAdvance 5 -EnvA @() `
+    -EnvB @('TRACE_SEQ_READAHEAD=0') -LabelA 'readahead ON' -LabelB 'readahead OFF'
+```
+
+The second is the one that can catch a STALE frame: it changes the EXR pass and
+then looks at the very next frame, which the reader was holding for the old pass
+while paused. `-Steps 1` is what makes it sensitive -- by frame 7 everything on
+screen was read after the change. `seqreverse.ps1`'s self-comparison guard now
+resolves the read-ahead switch as well as the stride switch (absent means ON for
+both, and `TRACE_SEQ_PROFILE=1` switches the reader off).
+
 ## Run the reversal set, not just a sweep
 
 A single smooth drag scores perfectly on every throughput number and still

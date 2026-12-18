@@ -57,6 +57,7 @@
 #endif
 #include <windows.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 #include <dxgi1_4.h>
 #pragma comment(lib, "dxgi.lib")
 #endif
@@ -184,7 +185,8 @@ QJsonObject procJson(const ProcSample& begin, const ProcSample& end, double wall
 } // namespace
 
 int MainWindow::runPerfSelfTest(const QString& mediaPath, const QString& outPathArg,
-                                double playSeconds, const QStringList& legsArg) {
+                                double playSeconds, const QStringList& legsArg,
+                                double soakMinutes, const QStringList& soakMedia) {
     QJsonObject root;
     root["schema"] = 1;
     root["tool"] = QStringLiteral("trace-perf-selftest");
@@ -533,6 +535,341 @@ int MainWindow::runPerfSelfTest(const QString& mediaPath, const QString& outPath
     const auto wantLeg = [&](const char* name) {
         return legsArg.isEmpty() || legsArg.contains(QLatin1String(name));
     };
+
+    // ---- the long-session leg ---------------------------------------------
+    // Everything else in this file measures one gesture from a fresh open.
+    // This one asks the questions those cannot: does memory stay bounded over
+    // a long session, do handles and threads come back, and does a landing
+    // still land on its frame after the thousandth transition. It cycles the
+    // real commands over several media in ONE process -- including the
+    // transitions where an ownership bug shows up as a hang or a wrong frame
+    // rather than as a slow number: a click during playback, a drag with hard
+    // reversals under one press, a shuttle in each direction, and opening the
+    // next file while the current one is still playing.
+    //
+    // Nothing here is a pacing figure and none is reported as one, so this leg
+    // is valid on any display.
+    if (legsArg.contains(QStringLiteral("soak"))) {
+        QStringList media;
+        media << absPath;
+        for (const QString& m : soakMedia) {
+            const QFileInfo mi(m.trimmed());
+            if (mi.exists() && mi.isFile()) media << mi.absoluteFilePath();
+        }
+        const double budgetMs = std::max(0.25, soakMinutes) * 60000.0;
+        QElapsedTimer soak;
+        soak.start();
+
+        long long cycles = 0, opens = 0, openFailures = 0;
+        long long plays = 0, playNoFrame = 0, resumeChecks = 0, resumeFailures = 0;
+        long long seeks = 0, seekTimeouts = 0, seekMismatches = 0;
+        long long steps = 0, stepTimeouts = 0, stepMismatches = 0;
+        long long drags = 0, dragTimeouts = 0, dragMismatches = 0;
+        long long shuttles = 0, unsettled = 0;
+        long long revToFwdChecks = 0, revToFwdFailures = 0;
+        QJsonArray samples;
+        QJsonArray faults;
+        const auto fault = [&](const QString& what, const QString& path, long long a, long long b) {
+            if (faults.size() >= 60) return;
+            QJsonObject f;
+            f["t_min"] = round3(msSince(soak) / 60000.0);
+            f["what"] = what;
+            f["media"] = QFileInfo(path).fileName();
+            f["a"] = static_cast<qint64>(a);
+            f["b"] = static_cast<qint64>(b);
+            faults.append(f);
+        };
+        const auto handleCount = []() -> long long {
+#ifdef Q_OS_WIN
+            DWORD n = 0;
+            if (GetProcessHandleCount(GetCurrentProcess(), &n)) return static_cast<long long>(n);
+#endif
+            return -1;
+        };
+        const auto threadCount = []() -> long long {
+#ifdef Q_OS_WIN
+            const DWORD pid = GetCurrentProcessId();
+            const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if (snap == INVALID_HANDLE_VALUE) return -1;
+            THREADENTRY32 te;
+            te.dwSize = sizeof(te);
+            long long n = 0;
+            if (Thread32First(snap, &te)) {
+                do {
+                    if (te.th32OwnerProcessID == pid) ++n;
+                } while (Thread32Next(snap, &te));
+            }
+            CloseHandle(snap);
+            return n;
+#else
+            return -1;
+#endif
+        };
+        const auto takeSample = [&](const QString& label) {
+            const ProcSample ps = sampleProcess();
+            QJsonObject o;
+            o["t_min"] = round3(msSince(soak) / 60000.0);
+            o["at"] = label;
+            o["working_set_mb"] = round3(ps.workingSetMb);
+            o["private_mb"] = round3(ps.privateMb);
+            o["vram_mb"] = round3(ps.vramMb);
+            o["handles"] = static_cast<qint64>(handleCount());
+            o["threads"] = static_cast<qint64>(threadCount());
+            samples.append(o);
+        };
+        const auto stopAll = [&]() {
+            if (playTimer_.isActive() || playStartPending()) togglePlayPause();
+            if (waitUntil(settled, 8000.0) < 0.0) ++unsettled;
+            pump(80.0);
+        };
+        const auto sweep = [&](QSlider* s, long long from, long long to, double ms) {
+            QElapsedTimer sw;
+            sw.start();
+            for (;;) {
+                const double t = msSince(sw) / ms;
+                if (t >= 1.0) break;
+                s->setValue(static_cast<int>(
+                    from + std::llround(static_cast<double>(to - from) * t)));
+                pump(4.0);
+            }
+            s->setValue(static_cast<int>(to));
+        };
+
+        takeSample(QStringLiteral("start"));
+        while (msSince(soak) < budgetMs) {
+            for (const QString& path : media) {
+                if (msSince(soak) >= budgetMs) break;
+                // Deliberately NOT stopped first on odd cycles: the previous
+                // media may still be playing when this open arrives.
+                ++opens;
+                if (!openPath(path) || !currentMedia_.has_value()) {
+                    ++openFailures;
+                    fault(QStringLiteral("open failed"), path, 0, 0);
+                    stopAll();
+                    continue;
+                }
+                pump(250.0);
+                resize(kPerfWinW, kPerfWinH);
+                pump(250.0);
+                const long long maxF = playback_.state().maxFrame;
+                const bool canPlay = frameSource_ && frameSource_->canPlay() && maxF > 0;
+                const double fps = nominalFps();
+                const auto at = [&](double t01) {
+                    return static_cast<long long>(
+                        std::llround(std::clamp(t01, 0.0, 1.0) * static_cast<double>(maxF)));
+                };
+                QSlider* s = timelineSlider_;
+
+                // 1. Play from the top, then click the timeline WHILE playing:
+                //    the scrub must interrupt the run and the release resume it.
+                if (canPlay) {
+                    playbackFramesPresented_ = std::numeric_limits<long long>::min() / 2;
+                    togglePlayPause();
+                    ++plays;
+                    if (waitUntil([&]() { return playbackFramesPresented_ >= 1; }, 10000.0) < 0.0) {
+                        ++playNoFrame;
+                        playbackFramesPresented_ = 0;
+                        fault(QStringLiteral("play presented nothing"), path, 0, 0);
+                    }
+                    pump(1800.0);
+                    if (static_cast<double>(maxF) / fps > 6.0 && playTimer_.isActive()) {
+                        s->setValue(static_cast<int>(at(0.25)));
+                        s->setSliderDown(true);
+                        pump(60.0);
+                        s->setSliderDown(false);
+                        pump(1200.0);
+                        ++resumeChecks;
+                        if (!playTimer_.isActive() && !playStartPending()) {
+                            ++resumeFailures;
+                            fault(QStringLiteral("did not resume after a click during play"),
+                                  path, playback_.state().currentFrame, at(0.25));
+                        }
+                    }
+                    stopAll();
+                }
+
+                // 2. Six clicks, scattered. Each must land on its own frame.
+                if (maxF >= 12) {
+                    const double pos[] = {0.82, 0.11, 0.57, 0.33, 0.94, 0.05};
+                    int localTimeouts = 0;
+                    for (double p01 : pos) {
+                        const Landing l = clickSeek(at(p01));
+                        ++seeks;
+                        if (l.latencyMs < 0.0) {
+                            ++seekTimeouts;
+                            fault(QStringLiteral("seek timed out"), path, l.target, l.shown);
+                            if (++localTimeouts >= 2) break;
+                        } else if (l.shown != l.target) {
+                            ++seekMismatches;
+                            fault(QStringLiteral("seek landed elsewhere"), path, l.target, l.shown);
+                        }
+                        pump(40.0);
+                    }
+                }
+
+                // 3. Six steps out, six back.
+                if (maxF >= 24) {
+                    clickSeek(at(0.5));
+                    pump(120.0);
+                    const long long origin = playback_.state().currentFrame;
+                    int localTimeouts = 0;
+                    for (int i = 0; i < 12 && localTimeouts < 2; ++i) {
+                        const int delta = i < 6 ? +1 : -1;
+                        const long long expect = playback_.state().currentFrame + delta;
+                        const long long paintsBefore = viewer_->perfStats().paintCount;
+                        stepOneFrame(delta, "soak");
+                        ++steps;
+                        const double w = waitUntil([&]() {
+                            return settled() && playback_.state().currentFrame == expect
+                                && viewer_->perfStats().paintCount > paintsBefore;
+                        }, 15000.0);
+                        if (w < 0.0) {
+                            ++stepTimeouts;
+                            ++localTimeouts;
+                            fault(QStringLiteral("step timed out"), path, expect, shownFrame());
+                        } else if (shownFrame() != expect) {
+                            ++stepMismatches;
+                            fault(QStringLiteral("step showed another frame"), path, expect, shownFrame());
+                        }
+                        pump(30.0);
+                    }
+                    if (localTimeouts == 0 && playback_.state().currentFrame != origin) {
+                        ++stepMismatches;
+                        fault(QStringLiteral("steps did not return to origin"), path,
+                              origin, playback_.state().currentFrame);
+                    }
+                }
+
+                // 4. One drag, held under a single press, with two hard
+                //    reversals. The release must land on the frame it let go on.
+                if (maxF >= 48) {
+                    const long long a = playback_.state().currentFrame;
+                    const long long target = at(0.6);
+                    s->setValue(static_cast<int>(a));
+                    s->setSliderDown(true);
+                    sweep(s, a, at(0.9), 350.0);
+                    sweep(s, at(0.9), at(0.2), 350.0);
+                    sweep(s, at(0.2), target, 250.0);
+                    s->setSliderDown(false);
+                    ++drags;
+                    const double w = waitUntil([&]() {
+                        return settled() && playback_.state().currentFrame == target;
+                    }, 15000.0);
+                    if (w < 0.0) {
+                        ++dragTimeouts;
+                        fault(QStringLiteral("drag release timed out"), path, target, shownFrame());
+                    } else {
+                        pump(60.0);
+                        if (shownFrame() != target) {
+                            ++dragMismatches;
+                            fault(QStringLiteral("drag released on another frame"), path,
+                                  target, shownFrame());
+                        }
+                    }
+                }
+
+                // 5. A shuttle each way.
+                if (canPlay && static_cast<double>(maxF) / fps > 4.0) {
+                    clickSeek(at(0.7));
+                    startShuttle(-1, trace::core::ShuttleEntry::AtOneX);
+                    pump(1200.0);
+                    // L OUT OF THE REVERSE RUN, with no stop in between: J then
+                    // L. This is ordinary 1x forward playback arriving while a
+                    // shuttle run's timer is still ticking, and it is the one
+                    // route into a play-start that begins with a timer running.
+                    // It must come out as ordinary playback: a timer, sound
+                    // where the file has it, and about a second and a half of
+                    // media in a second and a half -- not the reverse run's
+                    // stale timeline dropping frames to "catch up".
+                    {
+                        const long long turnFrame = playback_.state().currentFrame;
+                        startShuttle(+1, trace::core::ShuttleEntry::AtOneX);
+                        pump(1500.0);
+                        ++revToFwdChecks;
+                        const double adv = static_cast<double>(
+                            playback_.state().currentFrame - turnFrame);
+                        const double expectAdv = 1.5 * fps;
+                        const bool soundOk = !audio_.hasAudio() || audio_.isPlaying();
+                        const bool rateOk = adv > 0.35 * expectAdv && adv < 1.4 * expectAdv;
+                        if (!playTimer_.isActive() || !soundOk || !rateOk) {
+                            ++revToFwdFailures;
+                            fault(!playTimer_.isActive()
+                                      ? QStringLiteral("J then L: no run")
+                                      : !soundOk ? QStringLiteral("J then L: playing with no sound")
+                                                 : QStringLiteral("J then L: wrong rate (frames advanced / expected)"),
+                                  path, static_cast<long long>(adv),
+                                  static_cast<long long>(expectAdv));
+                        }
+                    }
+                    stopAll();
+                    startShuttle(+1, trace::core::ShuttleEntry::AtTwoX);
+                    pump(900.0);
+                    stopAll();
+                    shuttles += 2;
+                }
+
+                // 6. On odd cycles, leave it PLAYING into the next open.
+                if (canPlay && (cycles % 2) == 1) {
+                    clickSeek(at(0.1));
+                    togglePlayPause();
+                    pump(600.0);
+                } else {
+                    stopAll();
+                }
+                takeSample(QFileInfo(path).fileName());
+            }
+            ++cycles;
+        }
+        stopAll();
+        closeMedia();
+        pump(1500.0);
+        takeSample(QStringLiteral("closed"));
+
+        // Quartile medians of private bytes over the whole run. The first
+        // quartile is caches filling; a leak is the LATER quartiles climbing.
+        QJsonObject o;
+        {
+            std::vector<double> priv;
+            for (const auto& v : samples) priv.push_back(v.toObject().value("private_mb").toDouble());
+            QJsonArray q;
+            const size_t n = priv.size();
+            for (int k = 0; k < 4 && n >= 8; ++k) {
+                std::vector<double> part(priv.begin() + static_cast<long long>(n * k / 4),
+                                         priv.begin() + static_cast<long long>(n * (k + 1) / 4));
+                q.append(round3(percentile(part, 0.50)));
+            }
+            o["private_mb_quartile_medians"] = q;
+            double mx = 0.0;
+            for (double v : priv) mx = std::max(mx, v);
+            o["private_mb_max"] = round3(mx);
+        }
+        o["minutes"] = round3(msSince(soak) / 60000.0);
+        o["media_count"] = static_cast<qint64>(media.size());
+        o["cycles"] = static_cast<qint64>(cycles);
+        o["opens"] = static_cast<qint64>(opens);
+        o["open_failures"] = static_cast<qint64>(openFailures);
+        o["plays"] = static_cast<qint64>(plays);
+        o["play_no_frame"] = static_cast<qint64>(playNoFrame);
+        o["resume_checks"] = static_cast<qint64>(resumeChecks);
+        o["resume_failures"] = static_cast<qint64>(resumeFailures);
+        o["seeks"] = static_cast<qint64>(seeks);
+        o["seek_timeouts"] = static_cast<qint64>(seekTimeouts);
+        o["seek_mismatches"] = static_cast<qint64>(seekMismatches);
+        o["steps"] = static_cast<qint64>(steps);
+        o["step_timeouts"] = static_cast<qint64>(stepTimeouts);
+        o["step_mismatches"] = static_cast<qint64>(stepMismatches);
+        o["drags"] = static_cast<qint64>(drags);
+        o["drag_timeouts"] = static_cast<qint64>(dragTimeouts);
+        o["drag_mismatches"] = static_cast<qint64>(dragMismatches);
+        o["shuttles"] = static_cast<qint64>(shuttles);
+        o["rev_to_fwd_checks"] = static_cast<qint64>(revToFwdChecks);
+        o["rev_to_fwd_failures"] = static_cast<qint64>(revToFwdFailures);
+        o["unsettled"] = static_cast<qint64>(unsettled);
+        o["faults"] = faults;
+        o["samples"] = samples;
+        root["soak"] = o;
+        return finish(0);
+    }
 
     QJsonObject legs;
     bool mediaDescribed = false;
