@@ -1596,6 +1596,14 @@ private:
     // the stride as an argument rather than recomputing it, because the two
     // must be decided together: a stride above 1 forces this to 1.
     long long computeScrubBatch(long long gap, long long stride) const;
+    // What one drag step asks the worker for; see planScrubStep().
+    struct ScrubStepPlan {
+        long long target = -1;
+        long long batch = 1;
+        bool keyframeLand = false;
+        long long keyframeFloor = -1;
+    };
+    ScrubStepPlan planScrubStep(long long from, long long pointer) const;
     bool suppressSliderSignal_ = false;
     // Set when a playback run stopped because there was nothing further to
     // show -- either the playhead reached the last frame, or the decoder ran

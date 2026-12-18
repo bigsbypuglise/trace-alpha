@@ -323,6 +323,15 @@ struct VideoPerfStats {
     // of the decoder, so the step was allowed to seek to it. `declined`: it did
     // not, and the step walked forward instead -- the same frames the unsampled
     // drag would have decoded, minus the ones not presented.
+    long long forwardHopsTaken = 0;
+    long long forwardHopsDeclined = 0;
+    // Keyframe landings that drained the codec after one packet instead of
+    // feeding the frame-threading pipeline to push the keyframe out.
+    long long kfLandEarlyDrains = 0;
+    // Early drains whose keyframe was NOT delivered, so the request went back
+    // and did an ordinary seek and walk. Should read 0; non-zero means the
+    // packet-side test and the frame-side test disagreed about that keyframe.
+    long long kfLandDrainFallbacks = 0;
     // Whether the re-seek is in force at all (TRACE_SEEK_OVERSHOOT_RESEEK=0
     // restores the clamp). Reported because without it the two counters above
     // read 0/0 both when nothing overshot and when the mechanism that would
@@ -481,6 +490,15 @@ public:
     // price of one decode, which is what the tick pays for every frame anyway.
     bool playbackStartNeedsPreroll(long long frame) const;
 
+    // The container's last keyframe at or before `frame`, as a frame index, or
+    // -1 when the container kept no index. An ESTIMATE good to a few frames
+    // (index timestamps are decode times) and built once at open, so it may be
+    // read from any thread whoever holds the decoder. Its one use is deciding
+    // whether a forward keyframe hop has a keyframe to hop to.
+    long long indexedKeyframeAtOrBefore(long long frame) const;
+    // The first indexed keyframe strictly after `frame`, or -1. Same estimate,
+    // same thread-safety.
+    long long indexedKeyframeAfter(long long frame) const;
     void setPlaybackDirection(int direction);
     void clearForwardQueue();
     void setHandoffTiming(double handoffMs);

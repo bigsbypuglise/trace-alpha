@@ -854,6 +854,49 @@ int scrubMaxStride() {
 // and then overshoots into the pointer, which reads as the picture twitching.
 constexpr double kScrubCatchUp = 0.25;
 
+// How many times faster than the decoder the pointer must be travelling before
+// a FORWARD drag on long-GOP media may hop keyframes. See computeScrubStride.
+constexpr double kScrubForwardHopDeficit = 2.0;
+
+// FORWARD KEYFRAME HOPS ON LONG-GOP -- BUILT, MEASURED, AND OFF BY DEFAULT.
+// TRACE_SCRUB_GOP_SAMPLE_FWD=1 turns them on.
+//
+// Part 2 of the scrub reliability phase let a BACKWARD drag on long-GOP media
+// stride when the pointer asks for more frames than the decoder supplies, by
+// delivering the keyframe a seek lands on. Forward stayed consecutive. The
+// December baseline measured the class where forward does not keep up either:
+// 4K HEVC (iPhone footage, 10-bit exports), where a one-second forward sweep
+// ended ~190 frames and ~570ms behind the hand with every frame in between
+// shown.
+//
+// This is the same mechanism with the sign flipped: the floor is the frame
+// after the one on screen, so a hop can never land behind the picture, and it
+// cannot pass the hand because it lands at-or-before a target that is itself
+// at-or-before the pointer. planScrubStep() only hops when the container's
+// index puts a keyframe ahead, and the decoder drains after the keyframe so a
+// hop costs one frame rather than a pipeline refill.
+//
+// WHY IT IS OFF. On iPhone 4K HEVC it does what it was built for when it
+// engages: the sweep ends ~85 frames / ~250ms behind instead of ~190 / ~570,
+// and a reversal gesture's end lag falls from ~260ms to ~40-130ms. But it
+// engages BISTABLY -- of two identical runs, one hopped 17 times and one not at
+// all -- because the stride controller's capacity estimate is frames presented
+// per second, and a hop presents far fewer frames than a walk: hopping lowers
+// the estimate, which asks for more hopping. That is section 15's feedback
+// loop, which the intra path escapes only because there one presented frame
+// costs one decode whatever the stride. And where it engages on a file that
+// was keeping up (1080p H.264 under a hard reversal gesture) it doubles the
+// seeks and the hitches for ~20ms of end lag. A drag that behaves differently
+// run to run is the complaint this work exists to answer, so it does not ship
+// on. What it needs is a capacity estimate taken from consecutive stretches
+// only; see docs/perf-initiative-report.md.
+bool scrubGopSampleForwardEnabled() {
+    static const bool on = [] {
+        return qgetenv("TRACE_SCRUB_GOP_SAMPLE_FWD") == "1" && scrubGopSampleEnabled();
+    }();
+    return on;
+}
+
 int scrubRearmMs() {
     static const int ms = [] {
         const QByteArray raw = qgetenv("TRACE_SCRUB_REARM_MS");
@@ -9480,8 +9523,8 @@ long long MainWindow::computeScrubStride(long long gap, int direction) const {
     // than the stride saves. The demand/supply controller below is unchanged
     // and shared, so intra behaviour is identical to the digit.
     if (!videoDecoder_.metadata().intraOnly) {
-        if (direction >= 0) return 1;
         if (!scrubGopSampleEnabled()) return 1;
+        if (direction >= 0 && !scrubGopSampleForwardEnabled()) return 1;
     }
     // No estimate yet -- the first frames of a gesture walk consecutively,
     // which is also the right answer for a drag that turns out to be slow.
@@ -9495,12 +9538,89 @@ long long MainWindow::computeScrubStride(long long gap, int direction) const {
     // is the guard that keeps every light-media case on the shipped path.
     const double perDecode = ctrlPointerFps_ / decodeFps;
     if (perDecode <= 1.0) return 1;
+    // FORWARD ON LONG-GOP NEEDS A REAL DEFICIT, NOT A MARGINAL ONE. A forward
+    // walk shows every frame, so falling a little behind costs a little lag and
+    // nothing else; a hop gives frames up. Below a factor of two the walk is
+    // the better picture, and the first cut of this -- which hopped at any
+    // deficit -- measured it: on 1080p H.264, decoding ~300 frames a second, a
+    // fast reversal gesture went from 13 seeks and 11 hitches to 32 and 19 for
+    // 30ms of lag. At two and above the walk never arrives (iPhone 4K HEVC: 200
+    // frames behind at the end of a one-second sweep) and the hop is the only
+    // thing that does.
+    if (direction >= 0 && !videoDecoder_.metadata().intraOnly
+        && perDecode < kScrubForwardHopDeficit) {
+        return 1;
+    }
 
     long long stride = static_cast<long long>(std::ceil(perDecode * (1.0 + kScrubCatchUp)));
     stride = std::clamp<long long>(stride, 1, scrubMaxStride());
     // Never step past the pointer. Overshooting would put the picture ahead of
     // the hand, which reads as the image leading rather than following.
     return std::min(stride, gap);
+}
+
+// ONE DECISION FOR BOTH PLACES A DRAG STEP IS POSTED (the chain in
+// onScrubResult and the first step in flushVideoScrub). They used to carry the
+// same six lines each, which is how two sites come to disagree.
+//
+// `from` is the frame on screen, `pointer` where the hand is. The plan is the
+// frame to ask for, how many consecutive frames the request may cover, and
+// whether the decoder may deliver the keyframe its seek lands on instead.
+//
+// BACKWARD on long-GOP (August, unchanged): a sampled step is eased over the
+// remaining gap and may land on a keyframe, floored at the pointer so the
+// picture never passes the hand.
+//
+// FORWARD on long-GOP: the same landing, floored at the frame after the one on
+// screen so a hop can never land BEHIND the picture -- but only when the
+// container's index puts a keyframe clearly ahead. Where it does not (the
+// target is inside the GOP the decoder is already in, or the file has one
+// keyframe in ten seconds), a forward seek would go backwards, so the step is
+// the ordinary consecutive batch: every frame decoded and shown, exactly what
+// a forward drag did before. The first cut of this let such a step stride
+// without hopping, i.e. decode twenty frames and show one, and measured as
+// more hitches for no ground gained.
+MainWindow::ScrubStepPlan MainWindow::planScrubStep(long long from, long long pointer) const {
+    ScrubStepPlan plan;
+    const int dir = pointer > from ? 1 : -1;
+    const long long gap = std::llabs(pointer - from);
+    long long stride = computeScrubStride(gap, dir);
+    const bool longGop = !videoDecoder_.metadata().intraOnly;
+    bool kfLand = stride > 1 && longGop;
+    long long step = kfLand
+        ? std::max(stride, static_cast<long long>(
+              std::ceil(static_cast<double>(gap) * kScrubEase)))
+        : stride;
+    if (kfLand && dir > 0) {
+        // Index timestamps are decode times and can sit a few frames early, so
+        // "ahead" means ahead by more than that slack -- and a hop AIMED at a
+        // keyframe aims the same slack past it, so the seek cannot fall short
+        // onto the keyframe before.
+        constexpr long long kForwardHopMarginFrames = 4;
+        const long long keyframe = videoDecoder_.indexedKeyframeAtOrBefore(from + step);
+        if (keyframe <= from + kForwardHopMarginFrames) {
+            // No keyframe inside the eased step. If there is one ahead that the
+            // hand has already passed, go to that: the eased step alone would
+            // leave the picture walking consecutively through a GOP while the
+            // pointer gains on it, and it then settles two or three GOPs
+            // behind instead of one. If there is none, this is the ordinary
+            // consecutive batch -- every frame decoded and shown.
+            const long long next =
+                videoDecoder_.indexedKeyframeAfter(from + kForwardHopMarginFrames);
+            if (next >= 0 && next + kForwardHopMarginFrames <= pointer) {
+                step = (next + kForwardHopMarginFrames) - from;
+            } else {
+                kfLand = false;
+                stride = 1;
+                step = 1;
+            }
+        }
+    }
+    plan.target = from + dir * step;
+    plan.batch = computeScrubBatch(gap, stride);
+    plan.keyframeLand = kfLand;
+    plan.keyframeFloor = !kfLand ? -1 : (dir < 0 ? pointer : from + 1);
+    return plan;
 }
 
 long long MainWindow::computeScrubBatch(long long gap, long long stride) const {
@@ -10060,8 +10180,6 @@ void MainWindow::onScrubResult() {
             if (!scrubTimer_.isActive()) scrubTimer_.start(kScrubCoalesceMs);
         } else {
             const int dir = pendingScrubFrame_ > activeScrubFrame_ ? 1 : -1;
-            const long long gap = std::llabs(pendingScrubFrame_ - activeScrubFrame_);
-            const long long stride = computeScrubStride(gap, dir);
             // Sampled backward steps on long-GOP carry the keyframe landing;
             // the floor is the pointer as it stands NOW, the freshest bound
             // on how far a landing may go. The step is EASED, not the bare
@@ -10075,15 +10193,14 @@ void MainWindow::onScrubResult() {
             // control ended 216. Same kScrubEase as the synchronous walk and
             // the batch: hops shrink as the picture arrives, and the floor
             // keeps the landing short of the hand.
-            const bool kfLand =
-                stride > 1 && dir < 0 && !videoDecoder_.metadata().intraOnly;
-            const long long step = kfLand
-                ? std::max(stride, static_cast<long long>(
-                      std::ceil(static_cast<double>(gap) * kScrubEase)))
-                : stride;
-            postScrubStep(activeScrubFrame_ + dir * step, dir,
-                          computeScrubBatch(gap, stride), kfLand,
-                          kfLand ? pendingScrubFrame_ : -1);
+            //
+            // FORWARD takes the same landing with a different floor: the frame
+            // after the one on screen. The seek lands at-or-before a target
+            // that is itself at-or-before the pointer, so the hand cannot be
+            // passed; what must be refused is a landing BEHIND the picture,
+            // and the floor is that refusal.
+            const ScrubStepPlan plan = planScrubStep(activeScrubFrame_, pendingScrubFrame_);
+            postScrubStep(plan.target, dir, plan.batch, plan.keyframeLand, plan.keyframeFloor);
         }
     }
 
@@ -10238,21 +10355,13 @@ void MainWindow::flushVideoScrub(bool forceExact) {
         if (scrubWorker_.busy() && scrubInFlightDir_ != 0 && scrubInFlightDir_ != dir) {
             scrubWorker_.supersede(supersedeInFlightRequests());
         }
-        const long long gap = std::llabs(targetFrame - walkFrom);
-        const long long stride = computeScrubStride(gap, dir);
         // Same keyframe-landing rule as the chain site: sampled backward steps
         // on long-GOP may land on the keyframe the seek reaches, floored at
         // the pointer so a landing never passes the hand, with the step eased
         // over the remaining gap (see the chain site for why the bare stride
         // converged too slowly to matter).
-        const bool kfLand =
-            stride > 1 && dir < 0 && !videoDecoder_.metadata().intraOnly;
-        const long long step = kfLand
-            ? std::max(stride, static_cast<long long>(
-                  std::ceil(static_cast<double>(gap) * kScrubEase)))
-            : stride;
-        postScrubStep(walkFrom + dir * step, dir, computeScrubBatch(gap, stride),
-                      kfLand, kfLand ? targetFrame : -1);
+        const ScrubStepPlan plan = planScrubStep(walkFrom, targetFrame);
+        postScrubStep(plan.target, dir, plan.batch, plan.keyframeLand, plan.keyframeFloor);
         refreshHud("Scrub");
         return;
     }
@@ -11537,17 +11646,19 @@ void MainWindow::refreshHud(const QString& action) {
             // high-water mark: on heavy media the budget cuts a batch of 4 to
             // 1, and `cap 4 last 1` is how that is told apart from a rule that
             // never ran.
-            // Long-GOP reads `bwd` rather than the old flat `GATED` since the
-            // keyframe landing (2026-08-20): backward steps may sample there,
-            // forward never does. `kf-land` is the count of deliveries that
+            // Long-GOP reads `gop` since forward keyframe hops (2026-12): steps
+            // in either direction may sample there. `bwd` is what it reads
+            // under TRACE_SCRUB_GOP_SAMPLE_FWD=0, the August behaviour, where
+            // backward steps may sample and forward never does. `kf-land` is the count of deliveries that
             // actually landed on a keyframe short of their strided target --
             // 0 on intra media and on every unflagged gesture by construction.
             const QString l7f = QString("sample %1 | stride %2 | batch cap %8 last %9 max %10 | skipped %3 over %4 steps | kf-land %11 | ctrl ptr %5 f/s cap %6 f/s | ra-walk %7f/seek")
                 .arg(!scrubSamplingEnabled() ? "OFF"
                      : !videoDecoder_.metadata().intraOnly
                          ? (!scrubGopSampleEnabled() ? "GATED"
-                            : (scrubStride_ > 1 || scrubKfLandings_ > 0) ? "ON-bwd"
-                                                                         : "idle-bwd")
+                            : (scrubStride_ > 1 || scrubKfLandings_ > 0)
+                                ? (scrubGopSampleForwardEnabled() ? "ON-gop" : "ON-bwd")
+                                : (scrubGopSampleForwardEnabled() ? "idle-gop" : "idle-bwd"))
                      : scrubStride_ > 1 ? "ON" : "idle")
                 .arg(scrubStride_)
                 .arg(scrubFramesSkipped_)
@@ -12027,7 +12138,8 @@ int MainWindow::runScrubSelfTest(const QString& clipPath) {
         << (asyncScrubEnabled() ? "on" : "OFF") << " | async landing "
         << (asyncLandingEnabled() ? "on" : "OFF") << " | sampling "
         << (scrubSamplingEnabled() ? "on" : "OFF") << " | gop-sample "
-        << (scrubGopSampleEnabled() ? "on" : "OFF") << " | paint gate "
+        << (scrubGopSampleEnabled() ? "on" : "OFF") << " | gop-fwd "
+        << (scrubGopSampleForwardEnabled() ? "on" : "OFF") << " | paint gate "
         << (scrubPaintGateEnabled() ? "on" : "OFF")
         // The HUD state changes what the run measures, twice over: a visible
         // HUD rebuilds its ~25-line string on every present (measured here as
