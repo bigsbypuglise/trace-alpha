@@ -1946,6 +1946,215 @@ https://github.com/bigsbypuglise/trace-alpha/releases/tag/v0.4.0-beta.1
   immediately before a tag is the wrong moment. It remains the cheapest
   outstanding CI addition.
 
+**THE PERFORMANCE INITIATIVE IS BUILT AND MEASURED (2026-12-17, branch
+`perf/playback-scrub-initiative`, NOT merged — the merge is the owner's). Record
+`docs/perf-initiative-report.md`; brief `docs/perf-initiative-brief.md`. READ THE
+REPORT'S VALIDITY SECTION FIRST.** Five things ship on, one was built and left
+off, and there is a machine-readable baseline now.
+
+- **THERE IS ONE ENTRY POINT FOR "DID THIS GET SLOWER" NOW.** `Trace.exe
+  --perf-selftest=<media>` writes one JSON per run (open / play / reverse / seek
+  / step / three play-start transitions, with DISTRIBUTIONS rather than means);
+  `scripts/measure/perfmatrix.ps1` runs it and `--scrub-selftest` over
+  `perf-manifest.json` (49 rows, 15 quick) into ONE result file;
+  `perfcompare.ps1` exits 0 / 1 (regression) / 2 (not comparable — different
+  display, or one cold and one warm). **It is not the exactness check**: its
+  seek leg trusts the decoder's own index. `mp4matrix.ps1` (the number out of
+  the picture) and `scrubbar.ps1` are still that, and all three are owed before
+  calling a change clean. The baseline binary is kept at `C:\tw_perf\base`
+  (`46920aa`), local tag `perf-baseline-261217`.
+- **STEADY-STATE MP4 PLAYBACK WAS NEVER THE PROBLEM AND THE BASELINE SAYS SO**:
+  handler p99 0.5–7 ms of 41.7 on every H.264/H.265 file. "Does not behave the
+  same from run to run" was two faults at the START of a run, both mechanisms:
+  **(a) every file with sound doubled one frame (~83 ms) at presented frame 2**,
+  because the first frame goes out on the wall clock while the audio device is
+  still priming and the audio clock then reads ~1.3 frames behind; **(b) Play
+  after a step, a click or a scrub paid a seek and GOP walk INSIDE the first
+  tick**, with the sound it had just started running on without it — 68 ms / 1
+  dropped frame on 4K H.264, **111 ms / 23 dropped on an iPhone 4K clip**, and
+  how bad depended on where in a GOP the playhead sat and whether the frame had
+  come from cache.
+- **PLAY-START PRE-ROLL (`TRACE_ASYNC_PLAYSTART=0` restores the old start).**
+  When Play is pressed and the decoder is not on the playhead
+  (`playbackStartNeedsPreroll`), the decoder is landed there on the WORKER with
+  the existing exact Step landing — flagged `forceDecode`, because a cache hit
+  would move the playhead and not the decoder, which is the whole fault — and
+  the clock and the sound start in `finishPlayStartPreroll()`. First-tick
+  handler **68 → 3, 111 → 3, 178 → 3 ms; drops 1/23/3 → 0**. **IT DOES NOT MAKE
+  THE WAIT SHORTER**: time to first new frame is unchanged (126 → 127 ms); the
+  walk moved off the UI thread and in front of the sound. `startShuttle` routes
+  ordinary 1x forward through `startPlaybackRun()` so L gets it too. A pre-roll
+  superseded by another landing would strand the run, so
+  `resumeStrandedPlayStart()` restarts it; `togglePlayPause` treats
+  `playStartPending()` as running, or a second Space during the pre-roll starts
+  a second run.
+- **A/V LOCK (`TRACE_AV_LOCK=0` restores hold/skip on rounding).** With sound
+  driving, the tick presents ONE frame per tick and moves the GATE E epoch by a
+  bounded 8% of a frame per tick toward zero error; hold and skip survive only
+  for gross error (≤ −2 frames, ≥ +1.5). Worst gap in a run **83.6 → 46 ms**,
+  held frames **1 → 0**, on every file with sound. **This is the same
+  composition rule as GATE E and `cd79d49`'s scar: one scheduler.** The audio
+  clock chooses the phase, the grid delivers it. The picture still leads its
+  sound by ~45 ms at the start and glides in over ~0.6 s at 44–46 ms spacing.
+  `TRACE_AV_PRIME_HOLD_MS=250` is the built alternative — wait for the device,
+  start together, first frame at ~107 ms instead of ~60 — **default 0, and which
+  one feels right is an owner hand-test, not a measurement.**
+- **NON-REFERENCE FRAMES ARE SKIPPED ON SEEK WALKS (`TRACE_WALK_SKIP_NONREF=0`)
+  AND IT IS WORTH 6%, NOT THE 60% THE PACKET COUNT SUGGESTS.** `skip_frame =
+  AVDISCARD_NONREF` per packet, only beyond the cache-fill window, reset to
+  default before any frame that is shown or cached. 60% of walked packets skip
+  on 4K HEVC and latency moves 464 → 435 ms, because under frame threading a
+  walk's wall time is the REFERENCE CHAIN. Exact by construction and never
+  negative, so it stays on; **do not present it as the answer to HEVC seek
+  latency — there is not one in this pass.**
+- **A STREAM WHOSE BASE RATE IS NOT ITS FRAME RATE (`TRACE_FPS_AVG_FALLBACK=0`).**
+  When `r_frame_rate` is more than 2x `avg_frame_rate`, the average is used
+  (FFmpeg's own guess does this only above 210). The F3 fixture goes from 47.7%
+  presented / landings timing out / scrub FAIL to 99.8% / 0 / PASS x4. **It does
+  NOT make identity exact on irregular VFR** — the index is still `round(pts ×
+  rate)`; that is F2's container frame table and is open.
+- **FORWARD KEYFRAME HOPS ARE BUILT AND OFF (`TRACE_SCRUB_GOP_SAMPLE_FWD=1`), AND
+  THE REASON IS §15's FEEDBACK LOOP ARRIVING FROM THE OTHER DIRECTION.** It
+  works when it engages (iPhone 4K forward sweep ends 83–85 frames behind
+  instead of 193) and it does not engage CONSISTENTLY: two identical runs, 17
+  hops and none. Capacity is frames *presented* per second, a hop presents far
+  fewer than a walk, so hopping lowers the estimate that asks for hopping. On a
+  file that was keeping up it triples seeks and doubles hitches. A drag that
+  differs run to run is the complaint this phase exists to answer. **Needs a
+  capacity estimate from consecutive stretches only, and a hand, before it can
+  ship.** The keyframe index (`indexedKeyframeAfter`), `planScrubStep()` and the
+  drain-after-keyframe are in the tree and inert while it is off; with it off
+  `planScrubStep` is the August behaviour.
+- **ONE EXR READ IS 186 ms OF SINGLE-CORE WORK THAT OpenImageIO ALREADY SPREADS
+  OVER EVERY CORE — SO READER THREADS DO NOT MULTIPLY THROUGHPUT.** Measured
+  with `exrprobe --parallel` on the 27-channel DWAA file: 1 reader 24.4 f/s, 2 →
+  28.8, 3 → 29.3, 8 → 27.5; four separate PROCESSES 7.2 each; OIIO limited to
+  one thread 5.4 f/s. `exr_threads` changes nothing. The machine's capacity for
+  that decode is ~25–30 f/s however it is arranged. **This is the checkpoint-2
+  scar read in advance**: the prediction written before the build was 85–100%,
+  not "2 workers = 2x".
+- **OFF-THREAD IMAGE-SEQUENCE READS SHIP ON (`TRACE_SEQ_READAHEAD=0`).**
+  `src/core/SequenceReadAhead.*`: two workers, each its own loader, a lookahead
+  CACHE and never a schedule (the tick still picks the frame), keyed by frame
+  and an epoch that changes with the media AND the active EXR pass, bounded by
+  bytes (512 MB). Same binary, three warm reps: **DWAA 27ch 64.4–65.5% →
+  97.5–98.6% forward and reverse; Cryptomatte 78 → 100%; click-to-frame 140 →
+  55 ms; a step blocks the UI 53 → 15 ms (PNG 28 → 1)**, handler p50 on the
+  sequences that already held real time 24 → 9.7 ms. Cost: +170 MB peak working
+  set at 1080p float, and DWAA now uses the whole machine (6.8 → 15.5 cores).
+  **It has no margin on the DWAA class**: one rep in a worker sweep read 85.4%.
+  Say "97–100%, and it can dip". The stride-aware prefetch gate is bypassed
+  while it is active (`prefetchNeighbors()` → `scheduleSequenceReadAhead()`);
+  the rollback restores it exactly. Mid-drag it reads nothing speculative. 4K/8K
+  EXR is unmeasured, and the display mapping is still on the UI thread.
+- **THE DWAA LIMIT RECORDED ON 2026-08-25 ("~15 fps, about two-thirds of real
+  time") IS SUPERSEDED FOR THIS MACHINE** and the release-notes known-gap entry
+  needs rewording before the next release — to the new figure WITH its caveat,
+  not to "real time".
+- **THE PANEL WENT DARK PART-WAY THROUGH THE SESSION, AND THE RESULT FILES ARE
+  WHAT PROVED NOTHING WAS LOST.** Windows fell back to 1024x768 @ 60 Hz at about
+  20:30. Every perf result stores its own display, and all 25 files up to 20:27
+  read `Odyssey G95SC 5120x1440 239.999`. Everything after is frame identity,
+  memory or stability, none of it pacing. **A result file that carries the
+  display it was taken on is the only reason this is a statement rather than a
+  hope.**
+- **THE BURN-IN HARNESS COULD NOT READ A CORRECT BUILD ON THAT DESKTOP, THREE
+  WAYS.** With the dev HUD shown the viewer pillarboxes and the plate no longer
+  starts at the capture's left edge (17 of 17 legs "no plate row found");
+  trimming 16 px for an ~8 px border cut the plate's own left edge; and at the
+  default size the cells are ~40 px, where a two-pixel error in the plate's
+  measured height refuses 13 legs of 17. `mp4matrix.ps1 -HudOff -Maximize` and a
+  client-rect capture read all 17. **The reader refused rather than guessing
+  every time**, which is the property the October rewrite bought.
+- **THE INDEPENDENT REVIEW FOUND TWO REAL DEFECTS THAT EVERY MEASUREMENT HAD
+  MISSED, and the reason both were missed is the same: no leg of the matrix
+  drove the gesture.** **(a) J then L played silent on the reverse run's
+  timeline** — L out of a reverse run started the pre-roll while the shuttle's
+  timer was still ticking; the next tick superseded it, and both
+  `finishPlayStartPreroll()` and the stranded-run retry declined because a timer
+  was active. Fixed by stopping the timer before the pre-roll is posted. **The
+  finding was a reading, so it was turned into a measurement before it was
+  believed**: the soak leg's J→L check fails **8 of 8** on a build without the
+  fix and 0 of 8 with it. **(b) `lastWalkFrames` counted frames that came OUT of
+  the codec**, a discarded frame never comes out, and the reverse shuttle reads
+  that count as an exact keyframe position — August's "gop 41 on a GOP of 48" by
+  a new route. It is a DISTANCE from the landed keyframe now. *A statistic over
+  a quantity is not the quantity* — second time, same counter.
+- **`--perf-legs=soak` IS THE LONG-SESSION LEG** (`--perf-soak-minutes=N
+  --perf-soak-media=a|b|c`): one process cycling open / play / click-during-play
+  / seeks / steps / a drag with two reversals / J / **J then L** / 2x /
+  **open-while-playing** over several media, sampling private bytes, handles and
+  threads per cycle and counting every landing that timed out or showed another
+  frame. Nothing in it is a pacing figure, so it is valid on any display.
+- **CLOSE MEDIA LEFT ~600 MB BEHIND AND THE SOAK'S "closed" SAMPLE IS WHAT SAW
+  IT.** The conversion pool (up to 132 buffers, sized to cover a full cache) was
+  cleared only part-way through the NEXT `open()`. Released in `close()` now:
+  **756 → 233 MB private with nothing open**. Pre-existing — the same 751 MB
+  with every switch of this initiative off.
+- **THERE IS A SLOW LEAK AND IT PREDATES THIS WORK — MEASURED, NOT HUNTED.**
+  The soak's per-file series climbs linearly for the whole 35 minutes: about
+  **1.9 handles and 0.5 MB of private bytes per file opened** (the F3 fixture
+  reads 2,185 -> 2,557 handles and 699 -> 796 MB over 21 visits). A 12-minute
+  control with every switch of the initiative off climbs at the same rate cycle
+  for cycle (handles 2,082/2,103/2,119/2,144 against 2,086/2,103/2,119/2,148),
+  so it is not this work's. Threads are bounded (the jump after the first EXR
+  is OpenImageIO's own pool, created once). **That control is also the
+  fallback's negative control**: 20 landings timed out, every one on the F3
+  fixture with `TRACE_FPS_AVG_FALLBACK=0`, against none in the 35-minute run.
+  The leak is the first thing a follow-up should take: bisect by gesture (the
+  soak cycles ten per open) and read the handle TYPES.
+- **REGRESSION ON THE FINAL BUILD, AND WHAT IT IS NOT.** Taken on the 1024x768
+  fallback desktop, so frame identity and pass/fail only: `mp4matrix.ps1`
+  **19 of 21, 323 legs with 0 mismatches** (the two recorded exceptions:
+  `rot90`, unreadable by design, and the F3 fixture, 13 of 17 wrong at worst 395
+  -> 11 of 17 at worst **1**) - `scrubbar.ps1` **PASS, 22 files, 88 legs,
+  `delta 0`** - **25 of 25 transitions** - `seqstep`/`seqreverse` read-ahead on
+  vs off **0% differing** on DWAA, PIZ and PNG with every negative control
+  firing - an EXR pass change followed by the very next frame (the one the
+  reader was holding for the OLD pass) **0.00% differing, max delta 0** - five
+  selftests green. **Both builds through the quick matrix on that desktop, back
+  to back: 132 improved, 13 flagged, each accounted for and none the final
+  build's** (6 are the F3 fixture where the baseline was fast because it was
+  wrong, 3 are the read-ahead's stated memory and CPU, 4 are bimodal on both
+  builds). **Cold cache moves nothing on local NVMe video; the one cold cost is
+  the first pass over the 3.3 GB DWAA sequence, 72% against 100% warm.** **The
+  35-minute soak:
+  214 opens, 1,284 seeks, 2,568 steps, 214 drags, 172 J-then-L, ZERO faults.**
+  ~~THE TIMING MATRIX HAS NOT BEEN RE-RUN AT THE PANEL ON THE FINAL BUILD~~
+  **— DONE 2026-12-18, the next bullet.**
+- **THE PANEL MERGE GATE RAN ON 2026-12-18 (report section 7.4): 49 files x 3
+  reps on each build at 5120x1440 @ 239.999Hz, 275 improved, 22 flagged, 0 hard
+  failures — AND TWO OF THE FLAGS WERE REAL.** Thirteen were stated costs or the
+  wrong-rate fixture. Seven were a two-hour session's DRIFT, shown by re-running
+  the two builds ALTERNATING on the flagged files, where they overlap on every
+  one — **the builds had been timed one after the other, and a sequential A/B
+  cannot tell drift from a difference; interleave before believing a flag.**
+  The two real ones are rapid direction changes on B-frame files, and both
+  trace to the non-reference skip making a walk finish sooner, which changes
+  which of a reversal's requests complete. **(a) FIXED: the skip is
+  `RequestMode::Step` only now, never a drag** — 4K H.264 with B-frames read 14
+  seeks / ~190ms behind at the end on 4 of 6 against 13 / ~60ms on 14 baseline
+  runs of 14, and reads the baseline's figures after. **(b) NOT FIXED: the
+  single-keyframe 4K HEVC clip's rapid back-and-forth leg ends on a miss on
+  every run (9 seeks, ~310ms) against 7 seeks / ~12ms on the baseline**, because
+  click-to-frame on that clip is 25% faster (456 -> 338ms) and that moves where
+  a scripted gesture's requests fall. Exact throughout, hitches no worse. **A
+  timed script cannot say whether a hand sees it; it is owed to the owner, with
+  `TRACE_WALK_SKIP_NONREF=0` as the comparison.** DWAA read 99.8-100.0% forward
+  on all three reps this time (yesterday 97.5-98.6 and one 85.4): still say
+  "97-100%, and it can dip". After the one-line change: `scrubbar.ps1` PASS 22
+  files / 88 legs / `delta 0`, quick matrix 132 improved / 11 flagged, all in
+  the accounted classes. The full matrix was NOT run a third time.
+- **NINE COMMITS, EACH BUILT AT ITS OWN STATE** (a scratch worktree, one build
+  per cumulative state — the first split failed states 1-4 because a header
+  hunk that both declared the pre-roll predicate and the keyframe index went
+  whole to the later feature). Harness, pre-roll, A/V lock, non-reference skip,
+  average rate, forward hops, read-ahead, pool release, soak. **Not
+  independently revertable in general** — they share files and several are
+  adjacent — which is why every one has an environment switch instead.
+- **PART A (THE v2 APP ICON) WAS SKIPPED**: `trace-app-icon-v2.zip` was in none
+  of the three places the brief names, and the brief says not to improvise.
+
 **F1 (HARDWARE DECODE) IS BUILT, MEASURED AND CLOSED AS A NET LOSS ON THIS
 MACHINE (2026-10-31, branch `mp4-hwdec`, MERGED to `main` at `5821fce`).
 `TRACE_HWDEC=d3d11va` SHIPS OFF AND THE RECOMMENDATION IS THAT IT STAYS OFF --
@@ -6283,6 +6492,23 @@ Reverted, uncommitted. Benchmarked on 2160×3840 ProRes 4444 @ 1013 Mbps from Lu
    three options are in the stride-aware prefetch section above and in
    `docs/exr-prefetch-hud.md`.
 
+8. **THE PERFORMANCE INITIATIVE (2026-12-17) IS BUILT ON
+   `perf/playback-scrub-initiative` AND NOT MERGED.** Record
+   `docs/perf-initiative-report.md`. Shipping on: the play-start pre-roll, the
+   A/V lock, non-reference skipping on seek walks, the average-rate fallback and
+   off-thread image-sequence reads. Built and off: forward keyframe hops. **Open
+   and ranked**: (a) the timing matrix on the final build at the panel — the
+   merge gate; (b) HEVC seek latency, which is still a GOP walk (-6% and no
+   more; the window is alive throughout); (c) forward drags on 4K HEVC, which
+   need a capacity estimate that hopping cannot move before the hops can ship;
+   (d) open-to-first-picture, unchanged, with two measured levers not built (the
+   audio demuxer opened after the first paint, 50-120ms; the first frame
+   returned after one packet rather than a full frame-threading pipeline,
+   50-140ms on 4K long-GOP); (e) exact frame identity on irregular VFR, which is
+   F2's container frame table; (f) the EXR display mapping, still on the UI
+   thread and re-measuring the float range every frame, which is the next limit
+   at 4K EXR.
+
 ## Where scrub stands (2026-08-07, second session)
 
 Forward dragging was already signed off ("feeling really nice"). This session
@@ -6516,6 +6742,28 @@ fire on Ctrl+C. `warnOnShortcutCollisions()` prints that class at startup and
 already reports one PRE-EXISTING instance (bare `L` against `Ctrl+L`, measured
 harmless). Harness `scripts/measure/passkeys.ps1`; record
 `docs/exr-stage2-keyboard-surface.md`.
+
+**Performance initiative switches (2026-12-17), each the control for its own
+change; "default" is what ships.** **`TRACE_ASYNC_PLAYSTART=0`** (default on:
+Play starts the clock at once and pays any seek inside the first tick — the
+pre-initiative start), **`TRACE_AV_LOCK=0`** (default on: hold / skip a frame on
+audio-clock rounding instead of steering the tick grid),
+**`TRACE_AV_PRIME_HOLD_MS=N`** (default 0: wait up to N ms for the audio device
+before the first frame, so picture and sound start together; built, measured at
+~107ms to first frame against ~60, and left off pending a hand test),
+**`TRACE_WALK_SKIP_NONREF=0`** (default on: decode every frame on the way to a
+seek target), **`TRACE_FPS_AVG_FALLBACK=0`** (default on: always trust the
+container's base rate — **read the HUD's `fps` field, which prints `(avg; base
+N)` when the fallback is in force**), **`TRACE_SCRUB_GOP_SAMPLE_FWD=1`**
+(default OFF: forward keyframe hops on long-GOP drags, measured bistable) with
+**`TRACE_KF_LAND_DRAIN=0`** (no drain after a hopped keyframe; only matters with
+the former), **`TRACE_SEQ_READAHEAD=0`** (default on: image-sequence frames load
+synchronously on the UI thread and the stride-aware prefetch gate is back in
+force — the HUD's `seq-prefetch` line carries `ra on wN` / `ra off (env)`; it is
+also off under `TRACE_SEQ_PROFILE=1`, whose stage clocks are not shared across
+threads), **`TRACE_SEQ_READAHEAD_WORKERS`** (default 2, 1..8; three and four
+measured no better), **`TRACE_SEQ_READAHEAD_MB`** (default 512) and
+**`TRACE_SEQ_READAHEAD_DEPTH`** (default 6 frames ahead while playing).
 
 **Tuning knobs**, all defaulting to shipped behaviour: `TRACE_ASYNC_SCRUB=0`
 (back to the synchronous walk), `TRACE_SCRUB_WALK_MS` / `TRACE_SCRUB_REARM_MS`

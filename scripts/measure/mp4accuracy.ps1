@@ -43,7 +43,22 @@ param(
     [int]$BurnInOffset = 0,
     [switch]$KeepOpen,
     # Skip the step-reversibility leg (slower; 4 extra captures).
-    [switch]$NoStepLeg
+    [switch]$NoStepLeg,
+    # Launch with the dev HUD hidden (the shipping look). Nothing here reads the
+    # HUD -- the burn-in comes out of the picture -- so this changes only the
+    # window's shape, and that is why it exists: on a small desktop the HUD is
+    # wider than the picture, the viewer pillarboxes, and the plate no longer
+    # starts at the capture's left edge, which the reader reports as "no plate
+    # row found" on every leg of a correct build. Measured on a 1024x768 fallback
+    # display (the panel had powered off mid-session): 17 of 17 legs unreadable
+    # with the HUD, readable without it.
+    [switch]$HudOff,
+    # Maximize the window before the first capture. The reader derives the
+    # plate's width from its measured HEIGHT, so its error is relative to the
+    # plate's size on screen: at a 461px-tall picture the plate is ~55px and a
+    # two-pixel error in that puts the last cells a third of a cell out. A
+    # maximized window on a small desktop is the largest picture available.
+    [switch]$Maximize
 )
 
 $ErrorActionPreference = 'Continue'
@@ -61,6 +76,21 @@ using System;
 using System.Runtime.InteropServices;
 public class TraceClick {
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
+}
+"@
+}
+# The CLIENT rectangle in screen coordinates. Its own type for the same reason
+# as TraceClick above, and its own type NAME because a type already loaded in
+# this PowerShell session cannot be redefined.
+if (-not ("TraceClient" -as [type])) {
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class TraceClient {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
 }
 "@
 }
@@ -154,18 +184,25 @@ function Capture-Window {
     # BOTH strips up indefinitely, and a capture of the shipping look is the one
     # worth keeping for a human to check afterwards.
     Move-CursorClear
-    $r = New-Object TraceWin+RECT
-    if (-not [TraceWin]::GetWindowRect($H, [ref]$r)) { return $false }
-    $w = $r.R - $r.L; $ht = $r.B - $r.T
+    # THE CLIENT AREA, EXACTLY -- not the window rect minus a guessed border.
+    # The reader takes the plate's left edge to be the first plate column it
+    # sees, and the plate starts at the picture's own left edge; a capture that
+    # trims 16px to clear Windows 11's invisible resize border (which is ~8px)
+    # therefore cuts 8px off the plate. On a large window that is a rounding
+    # error. On a small one -- an 803px capture, cells 42px wide -- it shifts
+    # every cell centre by a fifth of a cell and the reader, correctly, refuses
+    # ("bit cell N is not a solid fill"): 13 of 17 legs unreadable on a correct
+    # build at 1024x768. The client rect has no border to guess at.
+    $cr = New-Object TraceClient+RECT
+    if (-not [TraceClient]::GetClientRect($H, [ref]$cr)) { return $false }
+    $pt = New-Object TraceClient+POINT
+    $pt.X = 0; $pt.Y = 0
+    if (-not [TraceClient]::ClientToScreen($H, [ref]$pt)) { return $false }
+    $w = $cr.R - $cr.L; $ht = $cr.B - $cr.T
     if ($w -le 0 -or $ht -le 0) { return $false }
-    # Windows 11 puts an invisible resize border in GetWindowRect, so the first
-    # and last columns are whatever is behind Trace. The recorded fix is to drop
-    # 16px; the plate starts at the picture's own left edge, which is inside
-    # that, so trimming cannot clip a bit cell.
-    $trim = 16
-    $bmp = New-Object System.Drawing.Bitmap ($w - 2*$trim), $ht
+    $bmp = New-Object System.Drawing.Bitmap $w, $ht
     $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($r.L + $trim, $r.T, 0, 0, $bmp.Size)
+    $g.CopyFromScreen($pt.X, $pt.Y, 0, 0, $bmp.Size)
     $bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
     $g.Dispose(); $bmp.Dispose()
     return $true
@@ -212,13 +249,17 @@ function Go-ToFrame {
 Get-Process -Name Trace -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 400
 
-$restartArgs = @{ Clip = $Clip; Env = @("TRACE_HUD=1","TRACE_NO_AUDIO=1") }
+$restartArgs = @{ Clip = $Clip; Env = @($(if ($HudOff) { "TRACE_HUD=0" } else { "TRACE_HUD=1" }),"TRACE_NO_AUDIO=1") }
 if ($Exe) { $restartArgs.Exe = $Exe }
 & "$PSScriptRoot\restart.ps1" @restartArgs | Out-Null
 
 $h = Resolve-TraceWindow
 if ($h -eq [IntPtr]::Zero) { Write-Output "RESULT: FAIL -- no Trace window"; exit 1 }
 if (-not (Focus-TraceWindow -Handle $h)) { Write-Output "RESULT: FAIL -- foreground denied"; exit 1 }
+if ($Maximize) {
+    [void][TraceWin]::ShowWindow($h, 3)   # SW_MAXIMIZE
+    Start-Sleep -Milliseconds 500
+}
 Click-Picture -H $h
 
 $rows = New-Object System.Collections.Generic.List[object]

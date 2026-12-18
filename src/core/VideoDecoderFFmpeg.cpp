@@ -241,6 +241,87 @@ bool seekOvershootReseekEnabled() {
     return on;
 }
 
+// SKIP NON-REFERENCE FRAMES WHILE WALKING TO A TARGET (default ON;
+// TRACE_WALK_SKIP_NONREF=0 decodes every frame of every walk, which is the
+// control and the rollback).
+//
+// An exact seek on long-GOP media lands on the keyframe at-or-before the target
+// and decodes forward to it. Every frame on the way is decoded and thrown away
+// -- except the few nearest the target, which are converted into the frame
+// cache. A frame that NO OTHER FRAME REFERENCES (H.264 nal_ref_idc 0, HEVC
+// sub-layer non-reference pictures) contributes nothing to the frames after
+// it, so not decoding it changes no pixel of the frame that is shown: this is
+// exact, not approximate, and it is the codec's own discard point
+// (AVCodecContext::skip_frame = AVDISCARD_NONREF) rather than anything decided
+// here.
+//
+// It applies ONLY to packets whose own frame is further from the target than
+// the cache-fill window, so the landing frame and every frame the fill would
+// have cached are always decoded. Nothing that was ever displayed or cached is
+// skipped; what goes is work whose output was already being discarded.
+bool walkSkipNonRefEnabled() {
+    static const bool on = qgetenv("TRACE_WALK_SKIP_NONREF") != "0";
+    return on;
+}
+
+// THE NOMINAL RATE FOR A STREAM WHOSE BASE RATE IS NOT ITS FRAME RATE (default
+// ON; TRACE_FPS_AVG_FALLBACK=0 keeps the container's base rate, which is the
+// control and the rollback).
+//
+// Trace indexes frames as round(pts x rate). The rate comes from
+// av_guess_frame_rate(), which prefers r_frame_rate -- "the lowest rate at
+// which every timestamp can be represented", i.e. timescale / gcd(durations).
+// On a constant-rate file that IS the frame rate. On a file whose frame
+// durations vary with a small common divisor it is a much larger number that
+// no frame is actually spaced at: the corpus fixture reads r_frame_rate 120/1
+// on ~25 frames a second. Everything downstream then disagrees with itself --
+// the index range runs to 2396 while the frame count says 500, the tick fires
+// every 8.3ms, less than half the frames are presented, and landings time out
+// looking for indices that no frame has (finding F3).
+//
+// FFmpeg's own guess already falls back to the average rate when r_frame_rate
+// is above 210 and the average is below 70. The band it leaves is a base rate
+// of 70..210 on a much slower stream, and this closes it with the same test
+// stated relatively: base rate more than TWICE the average. A genuine
+// high-frame-rate file has an average equal to its base rate and is untouched;
+// so is ordinary variable-rate phone footage, whose two rates agree within a
+// few percent.
+//
+// WHAT THIS DOES NOT DO: it does not make frame identity exact on such a file.
+// The index is still round(pts x rate), and a stream whose timestamps wander
+// more than half a frame from a uniform grid still has frames that share an
+// index or skip one. That needs the container's own frame table (F2) and is
+// recorded as open. This makes the file PLAY at its real rate and reach its
+// whole length, which it did not.
+bool fpsAverageFallbackEnabled() {
+    static const bool on = qgetenv("TRACE_FPS_AVG_FALLBACK") != "0";
+    return on;
+}
+
+// DRAIN THE CODEC AFTER THE KEYFRAME WHEN THE KEYFRAME IS THE DELIVERY. Applies
+// to FORWARD keyframe hops only, which are themselves off unless
+// TRACE_SCRUB_GOP_SAMPLE_FWD=1; TRACE_KF_LAND_DRAIN=0 then feeds the pipeline
+// the ordinary way and is the control for this half alone.
+//
+// A sampled drag step on long-GOP media seeks and delivers the keyframe the
+// seek lands on. Under frame threading the codec does not hand that keyframe
+// back until about thread_count packets have been fed in behind it -- the
+// frames after it are decoded only to push it out, and are then thrown away by
+// the next hop's flush. Measured at open, where the same thing happens: the
+// first frame of a 4K HEVC file costs 64-142ms although it is one intra frame.
+//
+// Sending the keyframe and then the flush packet makes the codec finish what
+// it has and return it: one frame decoded, one frame delivered. The codec is
+// then at end-of-stream and cannot be fed until it is flushed, which is free
+// here because the next hop seeks anyway -- and where the next request is NOT
+// a seek, `drainedEarly` makes it one. Exact landings, steps and playback
+// never take this path: a paused frame is followed by a step, and a step from
+// a drained codec would pay a seek and a GOP walk for what is one decode today.
+bool kfLandDrainEnabled() {
+    static const bool on = qgetenv("TRACE_KF_LAND_DRAIN") != "0";
+    return on;
+}
+
 void seekLogLine(const QString& line) {
     static QFile* f = [] {
         auto* file = new QFile(QDir::tempPath() + "/trace_seeklog.txt");
@@ -517,6 +598,22 @@ struct VideoDecoderFFmpeg::Impl {
     bool inputEofReached = false;
     bool drainPacketSent = false;
     bool decoderFullyDrained = false;
+    // The codec was drained ON PURPOSE with input still remaining (the keyframe
+    // landing's early drain, see kfLandDrainEnabled). It cannot be fed again
+    // until it is flushed, so the next request must seek whatever it asks for.
+    // Distinct from the end-of-stream flags above: those mean the file ran
+    // out, and a request after them must NOT be answered with a seek per tick.
+    bool drainedEarly = false;
+    // Video packets handed to the codec since the last flush. The early drain
+    // applies to the FIRST one only -- the keyframe the seek landed on.
+    long long packetsSentSinceFlush = 0;
+
+    // Presentation-order frame indices of the container's keyframes, from the
+    // stream index as it stood at open. Estimates: index timestamps are decode
+    // times, so an entry can sit a few frames early on a reordered stream.
+    // Written once in open() and never again, which is what lets the UI thread
+    // read it while the decoder is leased to the worker.
+    std::vector<long long> keyframeIndexFrames;
 
     // Seek-decision diagnostics (TRACE_SEEK_LOG=1). Measurement only.
     long long requestCounter = 0;
@@ -1001,6 +1098,14 @@ void VideoDecoderFFmpeg::close() {
     impl_->seekTargetFrame = -1;
     impl_->reverseCache.clear();
     impl_->reverseCacheBytes = 0;
+    // CLOSE MEDIA RELEASES THE CONVERSION POOL TOO. The pool is sized to cover a
+    // full cache (up to 132 buffers), and it was only ever emptied part-way
+    // through the NEXT open -- so Close Media left the process holding ~600 MB
+    // of buffers for a file that was no longer open, and a file change carried
+    // the outgoing pool through the incoming file's open. A buffer the viewer
+    // still shows is a shared_ptr and outlives this. Found by the long-session
+    // leg's "closed" sample (756 MB private with nothing open).
+    impl_->convertPool.clear();
 #endif
     currentFrame_ = -1;
     lastRequestAbandoned_ = false;
@@ -1387,6 +1492,8 @@ bool VideoDecoderFFmpeg::open(const QString& path, QString& error) {
     impl_->inputEofReached = false;
     impl_->drainPacketSent = false;
     impl_->decoderFullyDrained = false;
+    impl_->drainedEarly = false;
+    impl_->packetsSentSinceFlush = 0;
     // The default comes from the one named constant beside the member, so this
     // line can no longer disagree with the initialiser it overwrites (F7).
     perfStats_.seekOvershootReseekEnabled = seekOvershootReseekEnabled();
@@ -1439,6 +1546,59 @@ bool VideoDecoderFFmpeg::open(const QString& path, QString& error) {
 
     AVRational fr = av_guess_frame_rate(impl_->fmt, stream, nullptr);
     if (fr.num <= 0 || fr.den <= 0) fr = AVRational{24, 1};
+    metadata_.fpsFromAverage = false;
+    metadata_.fpsContainerBase = av_q2d(fr);
+    {
+        const AVRational avg = stream->avg_frame_rate;
+        // "BASE IS TWICE THE AVERAGE" IS NECESSARY AND NOT SUFFICIENT. A
+        // constant 24fps file whose last sample is held for ten seconds has an
+        // average of 4 and a base of 24, and its base IS its cadence: using the
+        // average there would put six frames on every index. What separates the
+        // two cases is the TYPICAL spacing between samples, read from the
+        // container's own index -- the median, so a held frame or a gap cannot
+        // move it. The fallback is taken only when the usual spacing is itself
+        // far from one base period; with no index to ask there is no evidence,
+        // and no evidence means no change. Found by review.
+        bool typicalSpacingDisagrees = false;
+        if (fpsAverageFallbackEnabled() && avg.num > 0 && avg.den > 0
+            && av_q2d(fr) > 2.0 * av_q2d(avg)) {
+            const int entries = std::min(avformat_index_get_entries_count(stream), 20000);
+            std::vector<int64_t> ts;
+            ts.reserve(static_cast<size_t>(std::max(entries, 0)));
+            for (int i = 0; i < entries; ++i) {
+                const AVIndexEntry* e = avformat_index_get_entry(stream, i);
+                if (e && e->timestamp != AV_NOPTS_VALUE) ts.push_back(e->timestamp);
+            }
+            if (ts.size() >= 8) {
+                std::sort(ts.begin(), ts.end());
+                std::vector<int64_t> deltas;
+                deltas.reserve(ts.size());
+                for (size_t i = 1; i < ts.size(); ++i) {
+                    if (ts[i] > ts[i - 1]) deltas.push_back(ts[i] - ts[i - 1]);
+                }
+                if (deltas.size() >= 7) {
+                    std::nth_element(deltas.begin(), deltas.begin() + deltas.size() / 2,
+                                     deltas.end());
+                    const double medianS = static_cast<double>(deltas[deltas.size() / 2])
+                                         * av_q2d(stream->time_base);
+                    if (medianS > 0.0) {
+                        typicalSpacingDisagrees = av_q2d(fr) > 1.5 * (1.0 / medianS);
+                    }
+                }
+            }
+        }
+        if (typicalSpacingDisagrees) {
+            // Reduced so the pair stays inside the int range every consumer of
+            // fpsNum/fpsDen assumes; avg_frame_rate is already a reduced ratio
+            // of small terms on every container that reports one.
+            int num = 0, den = 0;
+            av_reduce(&num, &den, avg.num, avg.den, 1'000'000);
+            if (num > 0 && den > 0) {
+                fr = AVRational{num, den};
+                metadata_.fpsFromAverage = true;
+            }
+        }
+    }
     impl_->fpsQ = fr;
     // Both, and the rational first: the double is derived from it, not the
     // other way round. av_q2d(24000/1001) is 23.976023976023978, which is the
@@ -1624,6 +1784,27 @@ bool VideoDecoderFFmpeg::open(const QString& path, QString& error) {
 
     if (impl_->fmt->duration > 0) metadata_.durationSeconds = impl_->fmt->duration / static_cast<double>(AV_TIME_BASE);
 
+    // The container's keyframes, as presentation-order frame indices. MP4 and
+    // MOV carry a complete sample index in the header, so this is a walk over
+    // memory that find_stream_info already built; a container that keeps no
+    // index (or fills it in as it reads) yields an empty or partial list, and
+    // an empty list simply means "no forward hops" to the one consumer.
+    impl_->keyframeIndexFrames.clear();
+    {
+        const AVRational indexFrameTb{impl_->fpsQ.den, impl_->fpsQ.num};
+        const int entries = avformat_index_get_entries_count(stream);
+        impl_->keyframeIndexFrames.reserve(static_cast<std::size_t>(std::max(entries, 0) / 8 + 1));
+        for (int i = 0; i < entries; ++i) {
+            const AVIndexEntry* e = avformat_index_get_entry(stream, i);
+            if (!e || !(e->flags & AVINDEX_KEYFRAME)) continue;
+            const long long f = av_rescale_q_rnd(
+                e->timestamp - impl_->streamStartTs, impl_->streamTimeBase, indexFrameTb,
+                static_cast<AVRounding>(AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX));
+            impl_->keyframeIndexFrames.push_back(std::max<long long>(f, 0));
+        }
+        std::sort(impl_->keyframeIndexFrames.begin(), impl_->keyframeIndexFrames.end());
+    }
+
     perfStats_.openMs = static_cast<double>(openTimer.nsecsElapsed()) / 1'000'000.0;
     perfStats_.forwardQueueCapacity = 0;
 
@@ -1752,8 +1933,54 @@ bool VideoDecoderFFmpeg::open(const QString& path, QString& error) {
 #endif
 }
 
+long long VideoDecoderFFmpeg::indexedKeyframeAtOrBefore(long long frame) const {
+#ifdef TRACE_WITH_FFMPEG
+    if (!impl_ || impl_->keyframeIndexFrames.empty()) return -1;
+    const auto& k = impl_->keyframeIndexFrames;
+    auto it = std::upper_bound(k.begin(), k.end(), frame);
+    if (it == k.begin()) return -1;
+    return *(--it);
+#else
+    Q_UNUSED(frame);
+    return -1;
+#endif
+}
+
+long long VideoDecoderFFmpeg::indexedKeyframeAfter(long long frame) const {
+#ifdef TRACE_WITH_FFMPEG
+    if (!impl_ || impl_->keyframeIndexFrames.empty()) return -1;
+    const auto& k = impl_->keyframeIndexFrames;
+    auto it = std::upper_bound(k.begin(), k.end(), frame);
+    if (it == k.end()) return -1;
+    return *it;
+#else
+    Q_UNUSED(frame);
+    return -1;
+#endif
+}
+
+bool VideoDecoderFFmpeg::playbackStartNeedsPreroll(long long frame) const {
+#ifdef TRACE_WITH_FFMPEG
+    if (!isOpen() || frame < 0) return false;
+    if (metadata_.intraOnly) return false;
+    // The walk the first tick would take is (frame + 1) - lastDecodedFrame
+    // frames, provided the decoder is at or behind the playhead and nothing
+    // forces a seek. Two is the audio catch-up's own everyday allowance.
+    constexpr long long kFreeWalk = 2;
+    const long long last = impl_->lastDecodedFrame;
+    const bool cheap = last >= 0 && last <= frame && (frame - last) <= kFreeWalk
+                    && currentFrame_ == frame && !impl_->decoderFullyDrained
+                    && !impl_->drainPacketSent;
+    return !cheap;
+#else
+    Q_UNUSED(frame);
+    return false;
+#endif
+}
+
 bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFrame, QString& error, RequestMode mode,
-                                       bool keyframeLand, long long keyframeFloor) {
+                                       bool keyframeLand, long long keyframeFloor,
+                                       bool forceDecode) {
 #ifdef TRACE_WITH_FFMPEG
     // The keyframe landing is a drag-preview behaviour and nothing else may
     // inherit it: Step is the exact-landing contract (delta 0), Playback is the
@@ -1901,6 +2128,49 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
     qint64 cacheConvertNs = 0;
     long long walkFrames = 0;
     long long walkCacheConverts = 0;
+    // Packets sent with the non-reference discard on, and frames that came out
+    // of that zone anyway (the reference frames). Their difference is what the
+    // codec skipped.
+    long long skipEligiblePackets = 0;
+    long long skipZoneFrames = 0;
+    // The index of the frame the seek LANDED on, and whether that frame was
+    // itself what the request delivered (a keyframe landing). With frames being
+    // discarded, "how many came out of the codec" is no longer "how far the
+    // walk went", and lastWalkFrames has a consumer that needs the second: the
+    // shuttle learns keyframe positions as `requested - walked`.
+    long long skipSeekLandedFrame = -1;
+    bool skipKeyframeLandDelivered = false;
+    // Whether to try at all: never on intra-only media (nothing is walked and
+    // every frame is its own reference) and never under hardware decode, whose
+    // frame path this session did not measure with a discard in force.
+    //
+    // AND NEVER DURING A DRAG (RequestMode::Scrub). The pixels would be just as
+    // exact there, but the panel run of 2026-12-18 measured what it does to the
+    // gesture: a walk that finishes sooner changes which of a reversal's
+    // requests complete and which are superseded, and on two B-frame files the
+    // drag then pays one or two MORE seeks and reaches the pointer later at the
+    // end -- the single-keyframe 4K HEVC clip read 9 seeks and ~310ms on six
+    // runs of six, against 7 seeks and ~12ms on the baseline, and 4K H.264 with
+    // B-frames read 14 seeks and ~190ms on four of six against 13 and ~60ms.
+    // With the switch off the same build fell back to the baseline's figures on
+    // most runs. A click, a release, a step and a play-start land through Step
+    // and keep the skip, which is where its ~6% was measured.
+    const bool skipNonRef = walkSkipNonRefEnabled() && !metadata_.intraOnly
+                         && mode != RequestMode::Scrub
+                         && impl_->hwPixFmt == AV_PIX_FMT_NONE;
+    perfStats_.walkSkipNonRefEnabled = walkSkipNonRefEnabled();
+    // The early drain is tried ONCE per request. If the frame it produced turns
+    // out not to be deliverable, the request falls back to an ordinary seek and
+    // walk -- which must not take the same shortcut again and fail the same way.
+    bool earlyDrainTried = false;
+    // FORWARD landings only. A backward landing is the August mechanism, bar-ed
+    // per file in scrub-pass-bar.csv, and it is left exactly as it was measured:
+    // it hops a handful of times per gesture, so the drain would change its
+    // timing for a saving that did not show up in the A/B. A forward landing is
+    // the only caller that hops often enough for the pipeline refill to be the
+    // whole cost.
+    const bool forwardKeyframeLand =
+        wantKeyframeLand && currentFrame_ >= 0 && frameIndex > currentFrame_;
     // Both set below, before the walk runs; read inside decodeUntilTarget.
     bool didSeek = false;
     long long cacheWindow = 0;
@@ -1946,7 +2216,23 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
         perfStats_.lastDetachMs = detachMs;
         perfStats_.lastCtxRebuilds = ctxRebuilds;
         perfStats_.lastConvertCalls = convertCalls;
-        perfStats_.lastWalkFrames = walkFrames;
+        // THE WALK'S LENGTH IS A DISTANCE, NOT A COUNT OF FRAMES THAT CAME OUT.
+        // The two were the same number until non-reference frames could be
+        // discarded; a discarded frame is walked past and never emerges. The
+        // reverse shuttle reads this as an exact keyframe position
+        // (`requested - walked`), so an undercount teaches it a keyframe grid
+        // that does not exist -- the "gop 41 on a GOP of 48" failure, arriving
+        // by a new route. Only when a discard was actually in force on this
+        // request, so with the switch off this is the old expression exactly.
+        long long walked = walkFrames;
+        if (skipEligiblePackets > 0 && skipSeekLandedFrame >= 0
+            && !skipKeyframeLandDelivered && frameIndex > skipSeekLandedFrame) {
+            walked = std::max(walked, frameIndex - skipSeekLandedFrame);
+        }
+        perfStats_.lastWalkFrames = walked;
+        perfStats_.walkNonRefEligible += skipEligiblePackets;
+        perfStats_.walkNonRefSkipped +=
+            std::max<long long>(0, skipEligiblePackets - skipZoneFrames);
         perfStats_.lastWalkCacheConverts = walkCacheConverts;
         perfStats_.lastWalkCacheConvertMs = static_cast<double>(cacheConvertNs) / 1'000'000.0;
 
@@ -2280,6 +2566,8 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
         impl_->inputEofReached = false;
         impl_->drainPacketSent = false;
         impl_->decoderFullyDrained = false;
+        impl_->drainedEarly = false;
+        impl_->packetsSentSinceFlush = 0;
         const double seekMs = static_cast<double>(seekTimer.nsecsElapsed()) / 1'000'000.0;
         perfStats_.lastSeekMs = seekMs;
         ++perfStats_.seekSamples;
@@ -2371,6 +2659,7 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
                     // re-seeked and re-showed a stale image.
                     QElapsedTimer drainTimer;
                     drainTimer.start();
+                    impl_->codec->skip_frame = AVDISCARD_DEFAULT;
                     avcodec_send_packet(impl_->codec, nullptr);
                     decodeNs += drainTimer.nsecsElapsed();
                     impl_->inputEofReached = true;
@@ -2380,12 +2669,57 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
                     av_packet_unref(impl_->pkt);
                     continue;
                 } else {
+                    // Decided per PACKET, from the packet's own presentation
+                    // index, and written before every send -- so the discard
+                    // can never outlive the walk that set it: the next packet
+                    // that is near a target, or is ordinary playback, puts it
+                    // back. Under frame threading the value is copied into the
+                    // worker context at submit, so it applies to exactly this
+                    // packet.
+                    //
+                    // Two frames of margin beyond the fill window, because the
+                    // monotonic bump below can move a frame's index up by one
+                    // on degenerate timestamps and a frame the fill expects
+                    // must never be the one that was not decoded.
+                    bool discard = false;
+                    if (skipNonRef && impl_->pkt->pts != AV_NOPTS_VALUE) {
+                        const long long pktFrame = frameFromPts(impl_->pkt->pts);
+                        discard = pktFrame >= 0
+                               && (target - pktFrame) > (std::max<long long>(cacheWindow, 0) + 2);
+                    }
+                    impl_->codec->skip_frame = discard ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+                    if (discard) ++skipEligiblePackets;
+                    // Is this the keyframe a landing will deliver? Decided from
+                    // the PACKET, before anything is spent: the first packet
+                    // after the flush, a keyframe, whose own index is short of
+                    // the target and not below the floor -- the same test the
+                    // delivery makes on the decoded frame further down.
+                    bool drainAfterThis = false;
+                    if (forwardKeyframeLand && !earlyDrainTried && kfLandDrainEnabled()
+                        && impl_->seekResolvePending && impl_->packetsSentSinceFlush == 0
+                        && impl_->hwPixFmt == AV_PIX_FMT_NONE
+                        && (impl_->pkt->flags & AV_PKT_FLAG_KEY)
+                        && impl_->pkt->pts != AV_NOPTS_VALUE) {
+                        const long long keyFrame = frameFromPts(impl_->pkt->pts);
+                        drainAfterThis = keyFrame < target && keyFrame >= keyframeFloor;
+                    }
                     QElapsedTimer sendTimer;
                     sendTimer.start();
                     const int sendRes = avcodec_send_packet(impl_->codec, impl_->pkt);
                     decodeNs += sendTimer.nsecsElapsed();
                     av_packet_unref(impl_->pkt);
                     if (sendRes < 0) continue;
+                    ++impl_->packetsSentSinceFlush;
+                    if (drainAfterThis) {
+                        earlyDrainTried = true;
+                        QElapsedTimer drainTimer;
+                        drainTimer.start();
+                        avcodec_send_packet(impl_->codec, nullptr);
+                        decodeNs += drainTimer.nsecsElapsed();
+                        impl_->drainPacketSent = true;
+                        impl_->drainedEarly = true;
+                        ++perfStats_.kfLandEarlyDrains;
+                    }
                 }
             }
 
@@ -2500,6 +2834,7 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
                         }
                     }
                     if (decodedFrame < 0) decodedFrame = 0;
+                    skipSeekLandedFrame = decodedFrame;
                 } else {
                     decodedFrame = frameFromPts(pts);
                     if (decodedFrame < 0) decodedFrame = 0;
@@ -2545,12 +2880,17 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
                     perfStats_.previewApproximate = true;
                     perfStats_.previewTargetFrame = target;
                     perfStats_.previewDisplayedFrame = decodedFrame;
+                    skipKeyframeLandDelivered = true;
                     pushReverseCache(outFrame);
                     return WalkResult::Produced;
                 }
 
                 if (decodedFrame < target) {
                     ++walkFrames;
+                    if (skipNonRef
+                        && (target - decodedFrame) > (std::max<long long>(cacheWindow, 0) + 2)) {
+                        ++skipZoneFrames;
+                    }
                     // Cache frames near the target for reverse stepping —
                     // but never during Scrub: previews are half-res and the
                     // extra conversions would drag scrub latency down.
@@ -2626,7 +2966,7 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
     // deliberately excluded: it must keep advancing the decoder rather than
     // being served from behind.
     const bool randomAccess = (mode != RequestMode::Playback) && !requestIsSequentialForward;
-    if ((requestIsBackward || randomAccess) && tryReverseCache(frameIndex)) {
+    if (!forceDecode && (requestIsBackward || randomAccess) && tryReverseCache(frameIndex)) {
         updatePerfStats();
         return true;
     }
@@ -2727,8 +3067,40 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
     const bool decoderCanReachByWalking =
         impl_->lastDecodedFrame >= 0 && frameIndex > impl_->lastDecodedFrame;
 
+    // A FORWARD KEYFRAME HOP IS ONLY WORTH ITS SEEK IF A KEYFRAME LIES AHEAD.
+    //
+    // A sampled forward drag step (keyframe landing requested, target ahead of
+    // the decoder) would otherwise always seek -- the last term below sends
+    // every forward Scrub gap larger than one frame to a seek. That is right
+    // when the seek lands on a keyframe the decoder has not reached: one seek
+    // and one decode replace a walk of a GOP or more. It is exactly wrong when
+    // the keyframe at-or-before the target is the one the decoder is already
+    // PAST, because the seek then goes backwards and the walk up to the target
+    // re-decodes everything the decoder had already done, plus the gap.
+    //
+    // The container's own index answers which case this is before anything is
+    // spent. Its timestamps are decode times, so the estimate can sit a few
+    // frames early on a stream with reordering -- hence the margin: only hop
+    // when the indexed keyframe is clearly ahead. A wrong answer in either
+    // direction costs time and never correctness, since a landing below the
+    // floor falls through to the exact walk and a declined hop IS the exact
+    // walk. No index (a container that does not keep one) means no hop.
+    bool forwardHopDeclined = false;
+    if (wantKeyframeLand && decoderCanReachByWalking && frameIndex > currentFrame_ + 1) {
+        constexpr long long kForwardHopMarginFrames = 4;
+        const long long indexedKeyframe = indexedKeyframeAtOrBefore(frameIndex);
+        forwardHopDeclined =
+            indexedKeyframe < 0
+            || indexedKeyframe <= impl_->lastDecodedFrame + kForwardHopMarginFrames;
+        if (forwardHopDeclined) ++perfStats_.forwardHopsDeclined;
+        else ++perfStats_.forwardHopsTaken;
+    }
+
     const bool needSeek =
         (currentFrame_ < 0) ||
+        // Drained on purpose with input still left: nothing can be fed to the
+        // codec until it is flushed, so every next request is a seek.
+        impl_->drainedEarly ||
         !decoderCanReachByWalking ||
         (frameIndex < currentFrame_) ||
         (mode == RequestMode::Step && std::llabs(frameIndex - currentFrame_) > 1) ||
@@ -2737,7 +3109,7 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
         // scrub preview of the same frame) instead of decoding forward.
         (mode != RequestMode::Playback && frameIndex == currentFrame_) ||
         (!requestIsSequentialForward && !smallPlaybackForwardJump
-             && frameIndex > currentFrame_ + 1);
+             && !forwardHopDeclined && frameIndex > currentFrame_ + 1);
 
     if (needSeek) {
         didSeek = true;
@@ -2866,6 +3238,8 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
         impl_->inputEofReached = false;
         impl_->drainPacketSent = false;
         impl_->decoderFullyDrained = false;
+        impl_->drainedEarly = false;
+        impl_->packetsSentSinceFlush = 0;
         if (!openCodecContext(/*allowHw=*/false, reopenError)) {
             // The codec context is gone and could not be rebuilt, so there is
             // no decoder left to run the overshoot loop below -- which would
@@ -2971,8 +3345,19 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
         // recover rather than report: reposition and decode the frame properly.
         // A failure *after* a seek is honest -- the frame genuinely is not in
         // the stream -- and still returns false rather than a stale image.
-        if (!didSeek && seekToFrame(frameIndex)) {
-            ++perfStats_.recoveredDecodeFailures;
+        //
+        // ONE EXCEPTION, AND IT IS A FAILURE THIS FUNCTION CAUSED ITSELF: an
+        // early drain (the forward keyframe landing) empties the codec on
+        // purpose after one packet. If the keyframe it was sent for is then not
+        // the frame delivered, nothing further can come out, and "the frame is
+        // not in the stream" would be false -- it was never asked for. That
+        // request goes round once more as an ordinary seek and walk, which
+        // cannot drain early again (earlyDrainTried). Counted separately from
+        // `recov`, whose value is that it means the decoder was mispositioned.
+        const bool drainFallback = didSeek && earlyDrainTried;
+        if ((!didSeek || drainFallback) && seekToFrame(frameIndex)) {
+            if (drainFallback) ++perfStats_.kfLandDrainFallbacks;
+            else ++perfStats_.recoveredDecodeFailures;
             const WalkResult retry = decodeUntilTarget(frameIndex);
             if (retry == WalkResult::Abandoned) {
                 lastRequestAbandoned_ = true;
@@ -3003,6 +3388,7 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
     Q_UNUSED(mode);
     Q_UNUSED(keyframeLand);
     Q_UNUSED(keyframeFloor);
+    Q_UNUSED(forceDecode);
     error = "FFmpeg support not enabled at build time.";
     return false;
 #endif

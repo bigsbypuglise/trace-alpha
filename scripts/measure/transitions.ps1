@@ -95,7 +95,13 @@ param(
     # tests run boundaries reached through QActions, and the overlay's controls
     # trigger the same actions the bar's do, so the coverage is the same either
     # way -- what the bar supplies is a control the harness can find.
-    [string[]]$Env = @()
+    [string[]]$Env = @(),
+    # Maximize the window before locating the controls. On a small desktop the
+    # section-4 window is too narrow for the docked bar's groove to reach the
+    # 300px the scan requires, and every case reports "groove or controls not
+    # located" -- 25 identical failures, which is a statement about the display
+    # and not about the build (measured on a 1024x768 fallback desktop).
+    [switch]$Maximize
 )
 
 Add-Type -AssemblyName System.Drawing
@@ -107,6 +113,7 @@ public class TR {
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, IntPtr e);
   public const uint DOWN = 0x0002, UP = 0x0004;
@@ -273,6 +280,10 @@ function RunCase([string]$name, [scriptblock]$enter, [scriptblock]$transition,
     $h = $p.MainWindowHandle
     [TR]::SetForegroundWindow($h) | Out-Null
     Start-Sleep -Milliseconds 300
+    if ($Maximize) {
+        [TR]::ShowWindow($h, 3) | Out-Null   # SW_MAXIMIZE
+        Start-Sleep -Milliseconds 600
+    }
 
     $geo = Geometry $h
     if ($null -eq $geo) { Write-Output "$name : FAIL - groove or controls not located"; return }

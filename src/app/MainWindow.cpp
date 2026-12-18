@@ -302,6 +302,53 @@ bool scrubPaintGateEnabled() {
     return on;
 }
 
+// The off-thread sequence reader's defaults (SequenceReadAhead.h). Both are
+// overridable -- TRACE_SEQ_READAHEAD_WORKERS, TRACE_SEQ_READAHEAD_MB.
+//
+// TWO WORKERS, AND NOT MORE, BECAUSE ONE READ ALREADY USES THE WHOLE MACHINE.
+// OpenImageIO decodes an EXR's scanline chunks on its own thread pool: one frame
+// of the 27-channel DWAA sequence is 186ms of single-core work that it finishes
+// in ~40ms on 16 cores (scripts/measure/exrprobe --parallel). So readers do not
+// multiply throughput the way decoder threads do -- measured on that file, one
+// reader manages 24.4 frames a second, two 28.8, three 29.3, eight 27.5, and
+// four separate PROCESSES 28.8 between them. The second worker buys the overlap
+// between one read finishing and the next starting; a third buys nothing and
+// holds another frame of memory.
+constexpr int kSeqReadAheadDefaultWorkers = 2;
+constexpr int kSeqReadAheadDefaultMb = 512;
+
+// Longest the UI thread waits for a read that is already in flight before
+// loading the frame itself. A read is tens of milliseconds on local storage;
+// the bound exists for storage that is not.
+constexpr int kSeqReadAheadWaitMs = 4000;
+
+// OFF-THREAD SEQUENCE READS. TRACE_SEQ_READAHEAD=0 is the rollback and restores
+// the synchronous loads exactly.
+//
+// It stands down under TRACE_SEQ_PROFILE=1 as well: that instrument times the
+// SYNCHRONOUS loader with unsynchronised counters, so running it beside worker
+// threads would both race and measure a path that is no longer the one in use.
+// The label on the HUD says which of the two is in force.
+bool seqReadAheadEnabled() {
+    static const bool on = [] {
+        const QByteArray v = qgetenv("TRACE_SEQ_READAHEAD");
+        if (!v.isEmpty() && v == "0") return false;
+        if (trace::core::seqprofile::enabled()) return false;
+        return true;
+    }();
+    return on;
+}
+
+QString seqReadAheadLabel() {
+    static const QString label = [] {
+        const QByteArray v = qgetenv("TRACE_SEQ_READAHEAD");
+        if (!v.isEmpty() && v == "0") return QStringLiteral("off (env)");
+        if (trace::core::seqprofile::enabled()) return QStringLiteral("off (profile)");
+        return v.isEmpty() ? QStringLiteral("on") : QStringLiteral("on (env)");
+    }();
+    return label;
+}
+
 // Whether the EXACT landing -- a groove click, a slider release, a frame step --
 // is decoded on the worker instead of on the UI thread. Default on;
 // TRACE_ASYNC_LANDING=0 restores the synchronous landing in the same binary and
@@ -321,6 +368,14 @@ bool scrubPaintGateEnabled() {
 // here claims to.
 bool asyncLandingEnabled() {
     static const bool on = [] { return qgetenv("TRACE_ASYNC_LANDING") != "0"; }();
+    return on;
+}
+
+// TRACE_ASYNC_PLAYSTART=0: start every run synchronously, i.e. let the first
+// tick find the decoder wherever it was left. The control for every play-start
+// figure, and the rollback.
+bool asyncPlayStartEnabled() {
+    static const bool on = [] { return qgetenv("TRACE_ASYNC_PLAYSTART") != "0"; }();
     return on;
 }
 
@@ -717,6 +772,56 @@ bool deadlineScheduleEnabled() {
     return on;
 }
 
+// THE A/V LOCK: with sound driving, the tick GRID follows the audio clock
+// instead of the audio clock being rounded onto a free-running grid.
+//
+// GATE E made the wake an absolute deadline on the wall clock, and the audio
+// path then asks, at each wake, "which frame is the sound at" and rounds. Two
+// clocks, one rounding: the answer is stable only while the wake happens to
+// sit away from the half-frame boundary, and where it sits is decided by when
+// Play was pressed. Every audio-mastered run measured before this started the
+// same way -- one frame presented on the wall clock while the device primed,
+// then a HELD frame when the audio clock arrived a frame and a third behind
+// it: a doubled 83ms gap at presented-frame 2 of every play-start, on every
+// file with a track and on no file without one.
+//
+// The lock is the ordinary answer: present one frame per wake, and discipline
+// WHEN the wake happens by the measured error, a bounded fraction of a frame
+// per tick. A frame is held or skipped only when the error is gross -- a real
+// stall or a source that cannot keep up -- which is what those two mechanisms
+// were always for. And the run does not present on the wall clock while the
+// device is still priming; it waits for the sound, bounded, so picture and
+// sound start together rather than the picture starting and then waiting.
+//
+// It needs the deadline schedule (the grid is what it moves), so the
+// TRACE_DEADLINE_SCHED=0 control keeps the old rounding. TRACE_AV_LOCK=0 is
+// the control for this alone, and the rollback.
+bool avLockEnabled() {
+    static const bool on = [] { return qgetenv("TRACE_AV_LOCK") != "0"; }();
+    return on && deadlineScheduleEnabled();
+}
+
+// How long a run may hold its first frame waiting for the audio device to
+// start making sound (TRACE_AV_PRIME_HOLD_MS, default 0 = do not wait).
+//
+// Both answers remove the doubled frame; they differ in what the first half
+// second looks like. WAITING starts the picture with the sound: measured, the
+// first frame moves ~107ms after Play instead of ~60ms, and from there picture
+// and sound are locked. NOT WAITING starts the picture at once, ~45ms ahead of
+// its sound, and the lock closes that lead by slowing the first dozen frames by
+// up to 8% each -- no frame is held or repeated either way. The default is the
+// one that keeps Play immediate; the other is one variable away for a hand to
+// judge, and is bounded so a device that never reports ready cannot freeze the
+// picture.
+double avPrimeHoldMs() {
+    static const double ms = [] {
+        bool ok = false;
+        const int v = qEnvironmentVariableIntValue("TRACE_AV_PRIME_HOLD_MS", &ok);
+        return ok ? static_cast<double>(std::clamp(v, 0, 500)) : 0.0;
+    }();
+    return ms;
+}
+
 // When a handler overran the frame period, re-arm at once instead of waiting for
 // the next grid slot. Default ON; TRACE_SCHED_FREERUN_LATE=0 restores the pure
 // grid rephase and is the control for every figure below.
@@ -796,6 +901,49 @@ int scrubMaxStride() {
 // and then overshoots into the pointer, which reads as the picture twitching.
 constexpr double kScrubCatchUp = 0.25;
 
+// How many times faster than the decoder the pointer must be travelling before
+// a FORWARD drag on long-GOP media may hop keyframes. See computeScrubStride.
+constexpr double kScrubForwardHopDeficit = 2.0;
+
+// FORWARD KEYFRAME HOPS ON LONG-GOP -- BUILT, MEASURED, AND OFF BY DEFAULT.
+// TRACE_SCRUB_GOP_SAMPLE_FWD=1 turns them on.
+//
+// Part 2 of the scrub reliability phase let a BACKWARD drag on long-GOP media
+// stride when the pointer asks for more frames than the decoder supplies, by
+// delivering the keyframe a seek lands on. Forward stayed consecutive. The
+// December baseline measured the class where forward does not keep up either:
+// 4K HEVC (iPhone footage, 10-bit exports), where a one-second forward sweep
+// ended ~190 frames and ~570ms behind the hand with every frame in between
+// shown.
+//
+// This is the same mechanism with the sign flipped: the floor is the frame
+// after the one on screen, so a hop can never land behind the picture, and it
+// cannot pass the hand because it lands at-or-before a target that is itself
+// at-or-before the pointer. planScrubStep() only hops when the container's
+// index puts a keyframe ahead, and the decoder drains after the keyframe so a
+// hop costs one frame rather than a pipeline refill.
+//
+// WHY IT IS OFF. On iPhone 4K HEVC it does what it was built for when it
+// engages: the sweep ends ~85 frames / ~250ms behind instead of ~190 / ~570,
+// and a reversal gesture's end lag falls from ~260ms to ~40-130ms. But it
+// engages BISTABLY -- of two identical runs, one hopped 17 times and one not at
+// all -- because the stride controller's capacity estimate is frames presented
+// per second, and a hop presents far fewer frames than a walk: hopping lowers
+// the estimate, which asks for more hopping. That is section 15's feedback
+// loop, which the intra path escapes only because there one presented frame
+// costs one decode whatever the stride. And where it engages on a file that
+// was keeping up (1080p H.264 under a hard reversal gesture) it doubles the
+// seeks and the hitches for ~20ms of end lag. A drag that behaves differently
+// run to run is the complaint this work exists to answer, so it does not ship
+// on. What it needs is a capacity estimate taken from consecutive stretches
+// only; see docs/perf-initiative-report.md.
+bool scrubGopSampleForwardEnabled() {
+    static const bool on = [] {
+        return qgetenv("TRACE_SCRUB_GOP_SAMPLE_FWD") == "1" && scrubGopSampleEnabled();
+    }();
+    return on;
+}
+
 int scrubRearmMs() {
     static const int ms = [] {
         const QByteArray raw = qgetenv("TRACE_SCRUB_REARM_MS");
@@ -836,6 +984,17 @@ MainWindow::MainWindow() {
     // rather than at first use so the timeline covers startup and every
     // later gesture with no first-gesture special case.
     msgLogInstall();
+    // The off-thread sequence reader's size. No thread is started here -- the
+    // workers come up on the first frame a sequence asks for -- so a session
+    // that never opens one pays nothing for these two numbers.
+    {
+        bool okWorkers = false, okMb = false;
+        const int workers = qEnvironmentVariableIntValue("TRACE_SEQ_READAHEAD_WORKERS", &okWorkers);
+        const int mb = qEnvironmentVariableIntValue("TRACE_SEQ_READAHEAD_MB", &okMb);
+        seqReadAhead_.configure(okWorkers ? workers : kSeqReadAheadDefaultWorkers,
+                                static_cast<long long>(okMb ? mb : kSeqReadAheadDefaultMb)
+                                    * 1024LL * 1024LL);
+    }
     setWindowTitle("Trace");
     setAcceptDrops(true);
     // The dev HUD ships hidden (UI roadmap step 2); `H` toggles it. TRACE_HUD=1
@@ -960,6 +1119,9 @@ MainWindow::MainWindow() {
             avgPeriodMs_ += (lastPeriodMs_ - avgPeriodMs_) / cn;
             avgOutsideMs_ += (lastOutsideMs_ - avgOutsideMs_) / cn;
             maxPeriodMs_ = std::max(maxPeriodMs_, lastPeriodMs_);
+            if (periodSamplesMs_.size() < kCadenceSampleCap) {
+                periodSamplesMs_.push_back(lastPeriodMs_);
+            }
 
             // DELIVERY, not work. Everything else on this line and the two
             // above measures what the tick DID; these count the times it was
@@ -1072,6 +1234,9 @@ MainWindow::MainWindow() {
                 ++handlerSamples_;
                 if (lastHandlerMs_ > tickFrameDurationMs_) ++handlerOverBudget_;
                 maxHandlerMs_ = std::max(maxHandlerMs_, lastHandlerMs_);
+                if (handlerSamplesMs_.size() < kCadenceSampleCap) {
+                    handlerSamplesMs_.push_back(lastHandlerMs_);
+                }
             }
         });
 
@@ -1263,6 +1428,36 @@ MainWindow::MainWindow() {
                               && !audio_.ended() && audio_.clockReady();
         audioClockPriming_ = audioDriving_ && audio_.isPlaying()
                           && !audio_.ended() && !audio_.clockReady();
+
+        // WAIT FOR THE SOUND, BOUNDED. While the device is priming it has made
+        // no sound, so a frame presented now is presented ahead of its audio
+        // and the run then has to hold one to let the sound catch up -- the
+        // doubled gap at the head of every audio-mastered start. Holding HERE
+        // instead costs one tick of start latency and no irregular gap,
+        // because nothing has been presented yet.
+        //
+        // Bounded by wall time since the run began: a device that never
+        // reports ready must degrade to picture-on-the-wall-clock, exactly as
+        // before, never to a frozen picture -- the stalled-sink lesson that the
+        // watchdog below already records for the running case.
+        const double kMaxAudioPrimeHoldMs = avPrimeHoldMs();
+        if (kMaxAudioPrimeHoldMs > 0.0 && isVideo && avLockEnabled() && audioClockPriming_
+            && playbackFramesPresented_ == 0 && sessionClock_.isValid()
+            && static_cast<double>(sessionClock_.nsecsElapsed()) / 1'000'000.0
+                   < kMaxAudioPrimeHoldMs) {
+            ++audioPrimeHolds_;
+            // The accumulator keeps the time it was fed; it has no vote on when
+            // video presents (GATE E) and is capped below, so nothing banks.
+            playbackAccumulatorMs_ = 0.0;
+            // THE TIMELINE STARTS WHEN THE HOLD ENDS, NOT WHEN IT BEGAN. A held
+            // tick advances the grid slot and not the frame, so a timeline left
+            // anchored at the first held tick reads the run as `holds - 1`
+            // frames behind for its whole length, and the real-time drop then
+            // skips picture to catch up with a deficit that is this hold. Unset
+            // here, it is established by the first tick that presents.
+            presentEpochNs_ = -1;
+            return;
+        }
 
         if (isVideo) {
             // The short tick exists to land on each frame's due time, not to
@@ -1470,7 +1665,61 @@ MainWindow::MainWindow() {
                     "Audio clock stalled - playback continued without sync", 4000);
             }
 
-            const long long delta = audioFrame - beforeFrame;
+            long long delta = audioFrame - beforeFrame;
+
+            if (avLockEnabled() && presentPeriodNs_ > 0.0) {
+                // How far the sound is past the time of the frame this tick
+                // would present (beforeFrame + 1), in frames. Positive: the
+                // picture is late. Negative: it is early.
+                const double err = audioFramePos - static_cast<double>(beforeFrame + 1);
+                avLockErrFrames_ = err;
+                avLockErrMaxFrames_ = std::max(avLockErrMaxFrames_, std::abs(err));
+
+                // INSIDE THE BAND THE PICTURE ADVANCES ONE FRAME AND THE GRID
+                // MOVES. The band is asymmetric on purpose: late by a frame
+                // and a half is the point where the clock has genuinely run
+                // past a frame (the old rule skipped at half a frame, i.e. on
+                // rounding noise), and early by two is the point where waiting
+                // is the only honest thing left.
+                constexpr double kLateSkipFrames = 1.5;
+                constexpr double kEarlyHoldFrames = -2.0;
+                if (err > kEarlyHoldFrames && err < kLateSkipFrames) {
+                    // A bounded fraction of a frame per tick. 8% is below what
+                    // reads as a speed change and takes a full frame of error
+                    // out in about half a second at 24fps; the same constant
+                    // is the gain, so the approach is exponential and cannot
+                    // overshoot. The epoch moves, not the period: every
+                    // deadline after this one moves with it, which is what
+                    // keeps the grid a grid.
+                    constexpr double kAvLockGain = 0.08;
+                    const double step = std::clamp(kAvLockGain * err, -kAvLockGain, kAvLockGain);
+                    presentEpochNs_ -= static_cast<qint64>(std::llround(step * presentPeriodNs_));
+                    // A NEGATIVE EPOCH MEANS "NO TIMELINE" EVERYWHERE ELSE, and
+                    // the epoch starts only one tick above zero -- so a device
+                    // clock running a few ppm fast, which this loop must follow
+                    // for the length of the run, would walk it through the
+                    // sentinel and silently re-anchor the timeline. Re-based by
+                    // whole periods instead: deadline(slot) = epoch + slot x
+                    // period and due = anchor + (now - epoch) / period are both
+                    // unchanged when the three move together.
+                    if (presentEpochNs_ < 0 && presentPeriodNs_ > 0.0) {
+                        const long long k = static_cast<long long>(std::ceil(
+                            static_cast<double>(-presentEpochNs_) / presentPeriodNs_)) + 1;
+                        presentEpochNs_ += static_cast<qint64>(
+                            std::llround(static_cast<double>(k) * presentPeriodNs_));
+                        presentSlot_ -= k;
+                        presentAnchorFrame_ += k;
+                    }
+                    delta = 1;
+                } else if (err <= kEarlyHoldFrames) {
+                    delta = 0;
+                } else {
+                    // Late past the band: catch up by the whole frames the
+                    // clock is ahead, through the bounded skip below.
+                    delta = 1 + static_cast<long long>(std::floor(err + 0.5));
+                }
+            }
+
             if (delta <= 0) {
                 // Sound has not reached the next frame yet. Hold the current
                 // frame and take no decode step: requesting the same index in
@@ -4024,6 +4273,9 @@ void MainWindow::releaseCurrentMedia() {
     endShuttleRun(/*landExactly=*/false);
     reclaimDecoder();
     scrubWorker_.stop();
+    // The off-thread sequence reader lets go of the outgoing media too. A read
+    // still running finishes into nothing; none of it can reach the next file.
+    seqReadAhead_.setSource(QStringList{}, QString{});
     playTimer_.stop();
     stopAudio();
     userPlayIntent_ = false;
@@ -4657,6 +4909,8 @@ void MainWindow::applyExrPass(int index, const char* reason) {
 
     stillLoader_.setPreferredPass(passes[static_cast<std::size_t>(index)].layer);
     frameCache_.clear();
+    // Every frame the off-thread reader holds or is reading is the OLD pass.
+    seqReadAhead_.setPreferredPass(passes[static_cast<std::size_t>(index)].layer);
     // The new pass gets its own Normalise range, measured from its first frame.
     // Explicit because two passes can share a mapping -- setDisplayMap() only
     // drops the pin when the MAPPING changes, and two position passes would
@@ -6751,6 +7005,26 @@ double MainWindow::reclaimDecoder() {
     // whose landing was superseded does not restore playback, because something
     // newer than that release now owns the state.
     if (landingPending_) {
+        // A PRE-ROLL THAT IS SUPERSEDED MUST NOT STRAND THE RUN. Every other
+        // landing kind is the end of a gesture; this one is the START of one,
+        // and the controller already says PlayingForward. Whatever took the
+        // decoder back either ended the run itself -- a step, a jump, Stop --
+        // in which case the intent is gone and the retry below does nothing,
+        // or merely needed the decoder for a moment (a colour transform
+        // toggling re-delivers the frame), in which case nothing else will
+        // ever start the timer and the window would sit there claiming to
+        // play. Deferred to the event loop: the caller is mid-request.
+        //
+        // The run is marked STRANDED rather than simply retried once, because
+        // the thing that took the decoder back may itself be a landing (the
+        // colour re-delivery is): a single retry on the next loop turn would
+        // find that landing pending, decline, and never be asked again.
+        // resumeStrandedPlayStart() is called here and again whenever a later
+        // landing completes, and does nothing unless every condition holds.
+        if (landingKind_ == LandingKind::PlayStart) {
+            playStartStranded_ = true;
+            QTimer::singleShot(0, this, [this]() { resumeStrandedPlayStart(); });
+        }
         landingPending_ = false;
         landingKind_ = LandingKind::None;
         ++landingsSuperseded_;
@@ -6803,7 +7077,8 @@ double MainWindow::reclaimDecoder() {
 // taken at the identical moment -- loadCurrentFrame()'s own reclaimDecoder()
 // was the first thing it did. Nothing about the ordering is new; only the
 // thread that decodes afterwards is.
-bool MainWindow::requestExactFrameAsync(long long frame, int direction, LandingKind kind) {
+bool MainWindow::requestExactFrameAsync(long long frame, int direction, LandingKind kind,
+                                        bool forceDecode) {
     if (!asyncLandingEnabled()) return false;
     // Shares the worker, so the drag's own control switch turns this off too.
     // Two knobs that can disagree about whether the worker is in use would be a
@@ -6867,6 +7142,7 @@ bool MainWindow::requestExactFrameAsync(long long frame, int direction, LandingK
     request.mode = trace::core::VideoDecoderFFmpeg::RequestMode::Step;
     request.batch = 1;
     request.batchBudgetMs = 0.0;
+    request.forceDecode = forceDecode;
 
     landingPending_ = true;
     landingFrame_ = frame;
@@ -7101,6 +7377,20 @@ bool MainWindow::openPath(const QString& path) {
     if (item.kind != MediaKind::VideoFile) openedFileBytes_ = fi.size();
     frameCache_.clear();
     frameCache_.setWindowCenter(playback_.state().currentFrame);
+    // The off-thread reader follows the media: a sequence hands it the frame
+    // list, anything else hands it nothing, and either way every result it
+    // held for the previous media is dropped and every read still running for
+    // it is made stale.
+    {
+        QStringList readAheadPaths;
+        if (item.kind == MediaKind::ImageSequence && item.sequence.has_value()
+            && seqReadAheadEnabled()) {
+            const long long n = static_cast<long long>(item.sequence->frames.size());
+            readAheadPaths.reserve(static_cast<int>(n));
+            for (long long i = 0; i < n; ++i) readAheadPaths.push_back(sequenceFramePath(i));
+        }
+        seqReadAhead_.setSource(readAheadPaths, stillLoader_.preferredPass());
+    }
 
     // After frameSource_ exists and before the first HUD refresh. Parsing the
     // start timecode here rather than per refresh is the difference between one
@@ -7336,7 +7626,29 @@ bool MainWindow::loadCurrentFrame(QString& error, trace::core::VideoDecoderFFmpe
 
     if (currentMedia_->kind == MediaKind::ImageSequence) {
         frameCache_.setWindowCenter(frameIndex);
-        const auto cached = frameCache_.get(frameIndex);
+        auto cached = frameCache_.get(frameIndex);
+        // NOT IN THE WINDOW CACHE: ask the off-thread reader before loading it
+        // here. A frame it already holds costs nothing; one it is in the middle
+        // of reading costs the remainder of that read. One that is still only
+        // QUEUED goes to the front and waits for a worker to come free, so its
+        // worst case is the remainder of a read already running PLUS its own --
+        // more than a load from scratch, and accepted, because starting a third
+        // read beside two running ones is slower still (one read already uses
+        // every core). A frame it was never asked for comes back empty at once
+        // and takes the synchronous path below, unchanged -- that is every
+        // random access.
+        //
+        // currentImage_ must already describe this sequence, because a hit
+        // reuses its pass list (see below); it does after the first load, and
+        // the first load after an open or a pass change is always synchronous
+        // since both clear the reader.
+        if (!cached.has_value() && currentImage_.has_value() && sequenceReadAheadActive()) {
+            cached = seqReadAhead_.take(frameIndex, kSeqReadAheadWaitMs);
+            if (cached.has_value()) {
+                ++seqReadAheadHits_;
+                frameCache_.put(*cached);
+            }
+        }
         trace::core::seqprofile::bump(cached.has_value()
                                           ? trace::core::seqprofile::Stage::CacheHit
                                           : trace::core::seqprofile::Stage::CacheMiss);
@@ -7617,6 +7929,8 @@ void MainWindow::resetSequencePrefetchCounters() {
     seqPrefetchDeclined_ = 0;
     seqPrefetchLegacy_ = 0;
     seqPrefetchLoads_ = 0;
+    seqReadAheadHits_ = 0;
+    seqReadAhead_.resetCounters();
 }
 
 // WHICH POLICY IS IN FORCE, AND WHETHER A KNOB SAID SO.
@@ -7695,7 +8009,7 @@ QString MainWindow::sequencePrefetchHudLine() const {
     const QString dir = seqUnitDir_ == 0
         ? QStringLiteral("--")
         : QString("%1%2").arg(seqUnitDir_ > 0 ? "+" : "").arg(seqUnitDir_);
-    return QString("seq-prefetch %1 | last-stride %2 | gate run %3/%4 dir %5 warm %6/%7"
+    const QString base = QString("seq-prefetch %1 | last-stride %2 | gate run %3/%4 dir %5 warm %6/%7"
                    " | issued %8 decl %9 legacy %10 | cache hit %11 miss %12 (%13)"
                    " | loads %14/%15 = %16/frame")
         .arg(seqPrefetchPolicyLabel())
@@ -7714,6 +8028,29 @@ QString MainWindow::sequencePrefetchHudLine() const {
         .arg(loads)
         .arg(presented)
         .arg(perFrame);
+    // THE OFF-THREAD READER, ON THE SAME LINE AS THE POLICY IT REPLACES. With it
+    // on, `issued/decl/legacy` stay at 0 and `loads` counts only the frames
+    // this thread still had to read itself -- a random access, or a frame the
+    // reader had not been asked for. `ra hit` is presented frames it supplied,
+    // `wait` is how many of those the tick had to block for and for how long:
+    // a healthy run reads many hits and few, short waits.
+    const trace::core::SequenceReadAhead::Stats ra = seqReadAhead_.stats();
+    return base + QString(" | ra %1 w%2 hit %3 wait %4 (%5ms max %6ms) read %7ms max %8ms"
+                          " | held %9 (%10MB of %11) fly %12 q %13 drop %14")
+        .arg(seqReadAheadLabel())
+        .arg(ra.workers)
+        .arg(seqReadAheadHits_)
+        .arg(ra.waited)
+        .arg(ra.waited > 0 ? ra.waitMsTotal / static_cast<double>(ra.waited) : 0.0, 0, 'f', 1)
+        .arg(ra.waitMsMax, 0, 'f', 1)
+        .arg(ra.loadMsAvg, 0, 'f', 1)
+        .arg(ra.loadMsMax, 0, 'f', 1)
+        .arg(ra.readyCount)
+        .arg(static_cast<double>(ra.readyBytes) / (1024.0 * 1024.0), 0, 'f', 0)
+        .arg(static_cast<double>(ra.budgetBytes) / (1024.0 * 1024.0), 0, 'f', 0)
+        .arg(ra.inFlight)
+        .arg(ra.queued)
+        .arg(ra.droppedStale + ra.droppedUnwanted + ra.evicted);
 }
 
 // Load one frame into the cache, or do nothing if it is already there or out of
@@ -7744,9 +8081,97 @@ void MainWindow::prefetchFrameIntoCache(long long idx) {
     frameCache_.put(cf);
 }
 
+// How far ahead of the playhead the reader may run, as a COUNT. The byte budget
+// usually binds first (SequenceReadAhead::affordableDepth); this is the ceiling
+// for small frames, where bytes would allow dozens and dozens would only be
+// work thrown away at the first seek.
+static int seqReadAheadMaxDepth() {
+    static const int n = [] {
+        bool ok = false;
+        const int v = qEnvironmentVariableIntValue("TRACE_SEQ_READAHEAD_DEPTH", &ok);
+        return std::clamp(ok ? v : 6, 1, 32);
+    }();
+    return n;
+}
+
+bool MainWindow::sequenceReadAheadActive() const {
+    return seqReadAheadEnabled() && seqPrefetchEnabled()
+        && currentMedia_.has_value() && currentMedia_->kind == MediaKind::ImageSequence
+        && seqReadAhead_.hasSource();
+}
+
+// WHICH FRAMES, IN WHAT ORDER.
+//
+// PLAYING: the frames ahead of the playhead in the direction of travel,
+// nearest first, as many as the byte budget allows. Consecutive, whatever the
+// observed stride: a sequence holding its budget presents every one of them,
+// and one that is skipping needs SOME frame of the next few -- which a
+// consecutive run always contains, where a prediction of the exact stride is
+// right only when the stride is steady. Frames behind the playhead are
+// released at once.
+//
+// PAUSED: the frame on either side, which is what a step wants and exactly what
+// the synchronous window loaded -- except that neither load now happens on this
+// thread, so a click or a step no longer pays for two frames it did not ask to
+// see.
+void MainWindow::scheduleSequenceReadAhead() {
+    const long long current = playback_.state().currentFrame;
+    const long long maxFrame = playback_.state().maxFrame;
+    std::vector<long long> frames;
+    long long keepLo = current;
+    long long keepHi = current;
+    // MID-DRAG: nothing speculative at all. The pointer is about to be
+    // somewhere else, so a neighbour read now is a frame nobody will look at --
+    // and it is not free, because one EXR read already occupies every core
+    // (see kSeqReadAheadDefaultWorkers): two of them running beside the load
+    // the next pointer position needs would slow the one read that matters.
+    // The release goes through the same call with the slider up and asks for
+    // the neighbours then.
+    if (timelineSlider_ && timelineSlider_->isSliderDown()) {
+        seqReadAhead_.want(frames, current, current);
+        return;
+    }
+    if (playTimer_.isActive()) {
+        const int dir = playback_.state().mode == PlaybackMode::PlayingReverse ? -1 : 1;
+        const int depth = seqReadAhead_.affordableDepth(seqReadAheadMaxDepth());
+        frames.reserve(static_cast<std::size_t>(depth));
+        for (int k = 1; k <= depth; ++k) {
+            const long long f = current + static_cast<long long>(dir) * k;
+            if (f < 0 || f > maxFrame) break;
+            frames.push_back(f);
+        }
+        // (`far` is a macro in the Windows headers.)
+        const long long farthest = current + static_cast<long long>(dir) * depth;
+        keepLo = std::min(current, farthest);
+        keepHi = std::max(current, farthest);
+    } else {
+        // Not a neighbour the window cache already holds. Stepping forward
+        // leaves the frame just shown in that cache, and asking the reader for
+        // it again would decode it a second time, beside -- and competing with
+        // -- the one read the next step is actually waiting on.
+        const auto wanted = [&](long long f) {
+            return f >= 0 && f <= maxFrame && !frameCache_.get(f).has_value();
+        };
+        if (wanted(current + 1)) frames.push_back(current + 1);
+        if (wanted(current - 1)) frames.push_back(current - 1);
+        keepLo = current - 1;
+        keepHi = current + 1;
+    }
+    seqReadAhead_.want(frames, keepLo, keepHi);
+}
+
 void MainWindow::prefetchNeighbors() {
     if (!seqPrefetchEnabled()) return;
     if (!currentMedia_.has_value() || currentMedia_->kind != MediaKind::ImageSequence) return;
+
+    // With the off-thread reader in force this function loads nothing: it says
+    // what is wanted and returns. The stride gate below exists to stop the
+    // SYNCHRONOUS window spending UI-thread time on frames that will not be
+    // shown, and there is no UI-thread time left to spend.
+    if (sequenceReadAheadActive()) {
+        scheduleSequenceReadAhead();
+        return;
+    }
 
     const long long current = playback_.state().currentFrame;
 
@@ -7845,11 +8270,15 @@ void MainWindow::togglePlayPause() {
         return;
     }
 
-    if (playTimer_.isActive()) {
+    if (playTimer_.isActive() || playStartPending()) {
+        // A run that is still pre-rolling is a run: Space during it is a
+        // pause, not a second start. The intent is cleared FIRST so the
+        // superseded pre-roll's retry (see reclaimDecoder) finds nothing to do.
+        userPlayIntent_ = false;
+        if (playStartPending()) reclaimDecoder();
         playTimer_.stop();
         stopAudio();
         playback_.pause();
-        userPlayIntent_ = false;
         playbackClock_.invalidate();
         playbackAccumulatorMs_ = 0.0;
     } else {
@@ -7890,6 +8319,10 @@ void MainWindow::togglePlayPause() {
 void MainWindow::startPlaybackRun() {
     const int direction = playback_.state().mode == PlaybackMode::PlayingReverse ? -1 : 1;
     prepareVideoRequest(trace::core::VideoDecoderFFmpeg::RequestMode::Playback, direction, false);
+    // The decoder is not on the playhead: land it there on the worker and start
+    // the clock when it arrives, rather than starting the clock now and paying
+    // the seek inside the first tick. finishPlayStartPreroll() re-enters here.
+    if (beginPlayStartPreroll(direction)) return;
     startAudioForPlayback();
     beginPlaybackTimeline();
     // Checkpoint 2 stage one, and it goes LAST because prepareVideoRequest calls
@@ -7905,6 +8338,89 @@ void MainWindow::startPlaybackRun() {
     if (direction > 0 && std::abs(st.speed - 1.0) < 1e-4) {
         startPlaybackPrefetch();
     }
+}
+
+bool MainWindow::beginPlayStartPreroll(int direction) {
+    if (!asyncPlayStartEnabled()) return false;
+    // This start already pre-rolled; whatever state that left is the state the
+    // synchronous start runs from.
+    if (playStartPrerolled_) return false;
+    if (direction <= 0) return false;
+    if (!currentMedia_.has_value() || currentMedia_->kind != MediaKind::VideoFile) return false;
+    const auto st = playback_.state();
+    // Ordinary 1x forward only. Reverse and every off-speed rung are shuttle
+    // runs, which already decode on the worker and never touch this path.
+    if (st.mode != PlaybackMode::PlayingForward || std::abs(st.speed - 1.0) > 1e-4) return false;
+    // Asked of the decoder, which prepareVideoRequest() has just taken back.
+    if (!videoDecoder_.playbackStartNeedsPreroll(st.currentFrame)) return false;
+    // forceDecode: the frame is on screen already and very likely in the cache.
+    // A cache hit would deliver it instantly and leave the decoder exactly
+    // where it is, which is the one thing this request exists to change.
+    // NO TICK MAY RUN WHILE THE PRE-ROLL IS OUT. Play from a pause arrives here
+    // with the timer stopped, but L out of a reverse run does not: the shuttle
+    // run has been ended and its timer is still ticking. Left running, the next
+    // tick takes the decoder back (superseding this landing), decodes on the UI
+    // thread on the REVERSE run's timeline, and both finishPlayStartPreroll()
+    // and the stranded-run retry then decline because a timer is active -- so
+    // the run plays with no sound and an epoch that says it is seconds behind.
+    // Found by review, not by measurement: no leg of the matrix presses L out
+    // of a reverse run. beginPlaybackTimeline() restarts the timer either way,
+    // including when the request below is declined and the start is synchronous.
+    playTimer_.stop();
+    stopAudio();
+    if (!requestExactFrameAsync(st.currentFrame, 1, LandingKind::PlayStart,
+                                /*forceDecode=*/true)) {
+        return false;
+    }
+    ++playStartPrerolls_;
+    return true;
+}
+
+// Start the run a superseded pre-roll left waiting, if it is still wanted.
+// Every clause is a way the run can have been ended or taken over since: the
+// user stopped it (intent gone), started something else (mode), is dragging,
+// or another request still holds the decoder. With all of them clear, the
+// controller says "playing" and nothing is driving it, which is the one state
+// this exists to leave.
+void MainWindow::resumeStrandedPlayStart() {
+    if (!playStartStranded_) return;
+    if (!userPlayIntent_ || playback_.state().mode != PlaybackMode::PlayingForward) {
+        playStartStranded_ = false;
+        return;
+    }
+    if (playTimer_.isActive()) {
+        playStartStranded_ = false;
+        return;
+    }
+    if (storageBusy_) {
+        // A storage read is pumping events and nothing calls back here when it
+        // finishes -- only a completed landing does. Ask again shortly rather
+        // than leave the controller saying "playing" with nothing driving it.
+        QTimer::singleShot(50, this, [this]() { resumeStrandedPlayStart(); });
+        return;
+    }
+    if (landingPending_ || scrubbing_
+        || (timelineSlider_ && timelineSlider_->isSliderDown())) {
+        // Not yet. A landing calls back here when it completes; a drag's own
+        // release restores playback from the same intent this reads.
+        return;
+    }
+    playStartStranded_ = false;
+    startPlaybackRun();
+}
+
+void MainWindow::finishPlayStartPreroll() {
+    playStartPrerollMs_ = landingLatencyMs_;
+    playStartPrerollMaxMs_ = std::max(playStartPrerollMaxMs_, playStartPrerollMs_);
+    // Something stopped the run while it was pre-rolling -- K, which pauses
+    // without taking the decoder back, is the one that reaches here. The frame
+    // has been re-landed and that is all there is to do.
+    if (!userPlayIntent_) return;
+    if (playback_.state().mode != PlaybackMode::PlayingForward) return;
+    if (playTimer_.isActive()) return;
+    playStartPrerolled_ = true;
+    startPlaybackRun();
+    playStartPrerolled_ = false;
 }
 
 // Everything a shuttle press does, in the one order that works.
@@ -7999,26 +8515,34 @@ void MainWindow::startShuttle(int direction, trace::core::ShuttleEntry entry) {
     //    clearForwardQueue() only zeroes perfStats_.forwardQueueDepth, a counter
     //    for the synchronous forward-fill queue that was removed in July 2026
     //    and is never written any other value.
-    prepareVideoRequest(trace::core::VideoDecoderFFmpeg::RequestMode::Playback, direction, true);
+    //
+    //    ORDINARY 1x FORWARD GOES THROUGH startPlaybackRun(), the one function
+    //    Play and resume-after-scrub already share. It is the same three calls
+    //    in the same order -- request, audio, timeline -- and going through it
+    //    is what gives L and the Fast-forward button's 1x rung the play-start
+    //    pre-roll, instead of a third copy of the sequence that does not have it.
+    if (ordinaryForwardPlay) {
+        startPlaybackRun();
+    } else {
+        prepareVideoRequest(trace::core::VideoDecoderFFmpeg::RequestMode::Playback, direction, true);
 
-    // 5. Audio. ONE call covers all four cases, because startAudioForPlayback()
-    //    asks audioShouldDrive() first and that already means "forward, at 1x,
-    //    on a video file with a track" -- so it stops the device for reverse and
-    //    for every rung above 1x rather than starting it. J's separate
-    //    stopAudio() was the same thing said twice.
-    startAudioForPlayback();
+        // 5. Audio. startAudioForPlayback() asks audioShouldDrive() first, and
+        //    that already means "forward, at 1x, on a video file with a track"
+        //    -- so on this branch it stops the device rather than starting it.
+        startAudioForPlayback();
 
-    // 6. The timeline, NOT a bare playTimer_.start(). See section 29.2 above;
-    //    this is the step whose omission is invisible until playback has been
-    //    running for several seconds.
-    beginPlaybackTimeline();
+        // 6. The timeline, NOT a bare playTimer_.start(). See section 29.2
+        //    above; this is the step whose omission is invisible until playback
+        //    has been running for several seconds.
+        beginPlaybackTimeline();
 
-    // 7. Above 1x, and in reverse at any speed, the run is a shuttle: the speed
-    //    is a sampling stride and presentation stays at one frame per source
-    //    period. Carrying the speed in the tick rate instead caps achieved speed
-    //    at per-frame decode cost, which is how ProRes 4444 asked for 2x and
-    //    delivered 1.00x while 4x delivered 1.33x.
-    if (!ordinaryForwardPlay) startShuttleRun(direction, stride);
+        // 7. Above 1x, and in reverse at any speed, the run is a shuttle: the
+        //    speed is a sampling stride and presentation stays at one frame per
+        //    source period. Carrying the speed in the tick rate instead caps
+        //    achieved speed at per-frame decode cost, which is how ProRes 4444
+        //    asked for 2x and delivered 1.00x while 4x delivered 1.33x.
+        startShuttleRun(direction, stride);
+    }
 
     // 8. The spec's temporary rate indicator, for every surface at once because
     //    this is the one place a shuttle rate is ever chosen. Shown only for a
@@ -8249,6 +8773,8 @@ void MainWindow::beginPlaybackTimeline() {
     lastDriftMs_ = 0.0;
     lastAvSyncMs_ = maxAvSyncMs_ = 0.0;
     audioRepeatedFrames_ = audioSkippedFrames_ = 0;
+    audioPrimeHolds_ = 0;
+    avLockErrFrames_ = avLockErrMaxFrames_ = 0.0;
     playbackDroppedFrames_ = playbackDropTicks_ = maxDropRun_ = 0;
     seqSkippedFrames_ = seqSkipTicks_ = maxSeqSkipRun_ = 0;
     // The prefetch line takes the SAME run boundary as every cadence counter
@@ -8265,6 +8791,10 @@ void MainWindow::beginPlaybackTimeline() {
     cadenceLongAt_.clear();
     handlerSamples_ = handlerOverBudget_ = 0;
     maxHandlerMs_ = 0.0;
+    handlerSamplesMs_.clear();
+    periodSamplesMs_.clear();
+    handlerSamplesMs_.reserve(kCadenceSampleCap);
+    periodSamplesMs_.reserve(kCadenceSampleCap);
     // GATE E: invalidate the presentation timeline rather than establishing it
     // here. The first tick sets the epoch, because the period depends on the
     // playback speed and that is read inside the tick.
@@ -8275,6 +8805,15 @@ void MainWindow::beginPlaybackTimeline() {
     presentSlotLatencyMs_ = 0.0;
     presentRephaseCount_ = 0;
     playTimer_.start();
+    // A sequence run asks for its first frames NOW rather than after its first
+    // present. While paused the off-thread reader holds one frame either side;
+    // a run wants a line of them ahead, and the tick only says so once it has
+    // presented something -- which left the second and fourth frames of every
+    // start waiting on reads that had only just been asked for (measured:
+    // doubled gaps at presented frames 2 and 4 on the 27-channel sequence).
+    // The timer is active as of the line above, so this takes the playing
+    // branch and the direction of the run being started.
+    if (sequenceReadAheadActive()) scheduleSequenceReadAhead();
 }
 
 // ---- Reverse shuttle --------------------------------------------------------
@@ -9205,8 +9744,8 @@ long long MainWindow::computeScrubStride(long long gap, int direction) const {
     // than the stride saves. The demand/supply controller below is unchanged
     // and shared, so intra behaviour is identical to the digit.
     if (!videoDecoder_.metadata().intraOnly) {
-        if (direction >= 0) return 1;
         if (!scrubGopSampleEnabled()) return 1;
+        if (direction >= 0 && !scrubGopSampleForwardEnabled()) return 1;
     }
     // No estimate yet -- the first frames of a gesture walk consecutively,
     // which is also the right answer for a drag that turns out to be slow.
@@ -9220,12 +9759,89 @@ long long MainWindow::computeScrubStride(long long gap, int direction) const {
     // is the guard that keeps every light-media case on the shipped path.
     const double perDecode = ctrlPointerFps_ / decodeFps;
     if (perDecode <= 1.0) return 1;
+    // FORWARD ON LONG-GOP NEEDS A REAL DEFICIT, NOT A MARGINAL ONE. A forward
+    // walk shows every frame, so falling a little behind costs a little lag and
+    // nothing else; a hop gives frames up. Below a factor of two the walk is
+    // the better picture, and the first cut of this -- which hopped at any
+    // deficit -- measured it: on 1080p H.264, decoding ~300 frames a second, a
+    // fast reversal gesture went from 13 seeks and 11 hitches to 32 and 19 for
+    // 30ms of lag. At two and above the walk never arrives (iPhone 4K HEVC: 200
+    // frames behind at the end of a one-second sweep) and the hop is the only
+    // thing that does.
+    if (direction >= 0 && !videoDecoder_.metadata().intraOnly
+        && perDecode < kScrubForwardHopDeficit) {
+        return 1;
+    }
 
     long long stride = static_cast<long long>(std::ceil(perDecode * (1.0 + kScrubCatchUp)));
     stride = std::clamp<long long>(stride, 1, scrubMaxStride());
     // Never step past the pointer. Overshooting would put the picture ahead of
     // the hand, which reads as the image leading rather than following.
     return std::min(stride, gap);
+}
+
+// ONE DECISION FOR BOTH PLACES A DRAG STEP IS POSTED (the chain in
+// onScrubResult and the first step in flushVideoScrub). They used to carry the
+// same six lines each, which is how two sites come to disagree.
+//
+// `from` is the frame on screen, `pointer` where the hand is. The plan is the
+// frame to ask for, how many consecutive frames the request may cover, and
+// whether the decoder may deliver the keyframe its seek lands on instead.
+//
+// BACKWARD on long-GOP (August, unchanged): a sampled step is eased over the
+// remaining gap and may land on a keyframe, floored at the pointer so the
+// picture never passes the hand.
+//
+// FORWARD on long-GOP: the same landing, floored at the frame after the one on
+// screen so a hop can never land BEHIND the picture -- but only when the
+// container's index puts a keyframe clearly ahead. Where it does not (the
+// target is inside the GOP the decoder is already in, or the file has one
+// keyframe in ten seconds), a forward seek would go backwards, so the step is
+// the ordinary consecutive batch: every frame decoded and shown, exactly what
+// a forward drag did before. The first cut of this let such a step stride
+// without hopping, i.e. decode twenty frames and show one, and measured as
+// more hitches for no ground gained.
+MainWindow::ScrubStepPlan MainWindow::planScrubStep(long long from, long long pointer) const {
+    ScrubStepPlan plan;
+    const int dir = pointer > from ? 1 : -1;
+    const long long gap = std::llabs(pointer - from);
+    long long stride = computeScrubStride(gap, dir);
+    const bool longGop = !videoDecoder_.metadata().intraOnly;
+    bool kfLand = stride > 1 && longGop;
+    long long step = kfLand
+        ? std::max(stride, static_cast<long long>(
+              std::ceil(static_cast<double>(gap) * kScrubEase)))
+        : stride;
+    if (kfLand && dir > 0) {
+        // Index timestamps are decode times and can sit a few frames early, so
+        // "ahead" means ahead by more than that slack -- and a hop AIMED at a
+        // keyframe aims the same slack past it, so the seek cannot fall short
+        // onto the keyframe before.
+        constexpr long long kForwardHopMarginFrames = 4;
+        const long long keyframe = videoDecoder_.indexedKeyframeAtOrBefore(from + step);
+        if (keyframe <= from + kForwardHopMarginFrames) {
+            // No keyframe inside the eased step. If there is one ahead that the
+            // hand has already passed, go to that: the eased step alone would
+            // leave the picture walking consecutively through a GOP while the
+            // pointer gains on it, and it then settles two or three GOPs
+            // behind instead of one. If there is none, this is the ordinary
+            // consecutive batch -- every frame decoded and shown.
+            const long long next =
+                videoDecoder_.indexedKeyframeAfter(from + kForwardHopMarginFrames);
+            if (next >= 0 && next + kForwardHopMarginFrames <= pointer) {
+                step = (next + kForwardHopMarginFrames) - from;
+            } else {
+                kfLand = false;
+                stride = 1;
+                step = 1;
+            }
+        }
+    }
+    plan.target = from + dir * step;
+    plan.batch = computeScrubBatch(gap, stride);
+    plan.keyframeLand = kfLand;
+    plan.keyframeFloor = !kfLand ? -1 : (dir < 0 ? pointer : from + 1);
+    return plan;
 }
 
 long long MainWindow::computeScrubBatch(long long gap, long long stride) const {
@@ -9755,11 +10371,17 @@ void MainWindow::onScrubResult() {
         if (landedKind == LandingKind::ScrubRelease) {
             resumePlaybackAfterScrub();
             refreshHud("Scrub Release");
+        } else if (landedKind == LandingKind::PlayStart) {
+            finishPlayStartPreroll();
+            refreshHud("Play");
         } else if (landedKind == LandingKind::Step) {
             if (currentMedia_.has_value()
                 && currentMedia_->kind == MediaKind::ImageSequence) {
                 prefetchNeighbors();
             }
+            // A landing that interrupted a play-start pre-roll without ending
+            // the run has just finished; the run it displaced can start now.
+            resumeStrandedPlayStart();
             refreshHud(landingHudLabel_);
         } else {
             refreshHud("Scrub");
@@ -9779,8 +10401,6 @@ void MainWindow::onScrubResult() {
             if (!scrubTimer_.isActive()) scrubTimer_.start(kScrubCoalesceMs);
         } else {
             const int dir = pendingScrubFrame_ > activeScrubFrame_ ? 1 : -1;
-            const long long gap = std::llabs(pendingScrubFrame_ - activeScrubFrame_);
-            const long long stride = computeScrubStride(gap, dir);
             // Sampled backward steps on long-GOP carry the keyframe landing;
             // the floor is the pointer as it stands NOW, the freshest bound
             // on how far a landing may go. The step is EASED, not the bare
@@ -9794,15 +10414,14 @@ void MainWindow::onScrubResult() {
             // control ended 216. Same kScrubEase as the synchronous walk and
             // the batch: hops shrink as the picture arrives, and the floor
             // keeps the landing short of the hand.
-            const bool kfLand =
-                stride > 1 && dir < 0 && !videoDecoder_.metadata().intraOnly;
-            const long long step = kfLand
-                ? std::max(stride, static_cast<long long>(
-                      std::ceil(static_cast<double>(gap) * kScrubEase)))
-                : stride;
-            postScrubStep(activeScrubFrame_ + dir * step, dir,
-                          computeScrubBatch(gap, stride), kfLand,
-                          kfLand ? pendingScrubFrame_ : -1);
+            //
+            // FORWARD takes the same landing with a different floor: the frame
+            // after the one on screen. The seek lands at-or-before a target
+            // that is itself at-or-before the pointer, so the hand cannot be
+            // passed; what must be refused is a landing BEHIND the picture,
+            // and the floor is that refusal.
+            const ScrubStepPlan plan = planScrubStep(activeScrubFrame_, pendingScrubFrame_);
+            postScrubStep(plan.target, dir, plan.batch, plan.keyframeLand, plan.keyframeFloor);
         }
     }
 
@@ -9957,21 +10576,13 @@ void MainWindow::flushVideoScrub(bool forceExact) {
         if (scrubWorker_.busy() && scrubInFlightDir_ != 0 && scrubInFlightDir_ != dir) {
             scrubWorker_.supersede(supersedeInFlightRequests());
         }
-        const long long gap = std::llabs(targetFrame - walkFrom);
-        const long long stride = computeScrubStride(gap, dir);
         // Same keyframe-landing rule as the chain site: sampled backward steps
         // on long-GOP may land on the keyframe the seek reaches, floored at
         // the pointer so a landing never passes the hand, with the step eased
         // over the remaining gap (see the chain site for why the bare stride
         // converged too slowly to matter).
-        const bool kfLand =
-            stride > 1 && dir < 0 && !videoDecoder_.metadata().intraOnly;
-        const long long step = kfLand
-            ? std::max(stride, static_cast<long long>(
-                  std::ceil(static_cast<double>(gap) * kScrubEase)))
-            : stride;
-        postScrubStep(walkFrom + dir * step, dir, computeScrubBatch(gap, stride),
-                      kfLand, kfLand ? targetFrame : -1);
+        const ScrubStepPlan plan = planScrubStep(walkFrom, targetFrame);
+        postScrubStep(plan.target, dir, plan.batch, plan.keyframeLand, plan.keyframeFloor);
         refreshHud("Scrub");
         return;
     }
@@ -10528,7 +11139,16 @@ void MainWindow::refreshHud(const QString& action) {
                 .arg(QFileInfo(QString::fromStdString(currentMedia_->path)).fileName())
                 .arg(vm.width)
                 .arg(vm.height)
-                .arg(QString::number(vm.fps, 'f', 3))
+                // Said out loud when the rate in force is the stream's AVERAGE
+                // rather than the base rate the container states: every index on
+                // screen is derived from it, and a rate Trace chose is not a
+                // rate the file declared.
+                .arg(vm.fpsFromAverage
+                         ? QString::number(vm.fps, 'f', 3)
+                               + QStringLiteral(" (avg; base ")
+                               + QString::number(vm.fpsContainerBase, 'f', 3)
+                               + QStringLiteral(")")
+                         : QString::number(vm.fps, 'f', 3))
                 .arg(vm.codecName)
                 .arg(perf.srcPixelFormat)
                 .arg(perf.srcBitDepth)
@@ -10969,7 +11589,17 @@ void MainWindow::refreshHud(const QString& action) {
                     .arg(audioStats.sinkBufferBytes)
                     .arg(audioStats.sinkFreeBytes)
                     .arg(audioStats.sinkState)
-                    .arg(QString::number(audioStats.clockSeconds, 'f', 3));
+                    .arg(QString::number(audioStats.clockSeconds, 'f', 3))
+                  // The A/V lock, read back off the running build: `off` under
+                  // TRACE_AV_LOCK=0 (or without the deadline schedule), else
+                  // the loop's error at the last tick and the worst of the run
+                  // in FRAMES, and the ticks held at the start waiting for sound.
+                  + (avLockEnabled()
+                         ? QString(" | lock err %1f (max %2) prime %3")
+                               .arg(QString::number(avLockErrFrames_, 'f', 2))
+                               .arg(QString::number(avLockErrMaxFrames_, 'f', 2))
+                               .arg(audioPrimeHolds_)
+                         : QStringLiteral(" | lock off"));
 
             // Buffer geometry and clock-loop health. The startup churn was
             // caused by the device buffer being twice what the clock constants
@@ -11105,8 +11735,14 @@ void MainWindow::refreshHud(const QString& action) {
             // to on-screen. NONE of them is UI-thread occupancy -- that is
             // `gap max`, immediately to the left, and it is the field this
             // change is judged on.
+            // `preroll`: play-starts that landed the decoder on the worker
+            // before starting the clock, with the last and longest wait. `off`
+            // rather than 0 under TRACE_ASYNC_PLAYSTART=0, for the reason
+            // `overshoot` prints it: nothing needed a pre-roll and nothing was
+            // allowed one must not read alike.
             const QString l7c = QString("ui | gap %1/%2ms (avg/max) | over %3ms: %4 of %5 | release %6ms"
-                                        " | landing %7 async %8 sync %9 sup %10 (%11ms max %12ms)")
+                                        " | landing %7 async %8 sync %9 sup %10 (%11ms max %12ms)"
+                                        " | preroll %13")
                 .arg(QString::number(uiGapAvg, 'f', 2))
                 .arg(QString::number(uiServiceGapMaxMs_, 'f', 1))
                 .arg(QString::number(kUiServiceGapMs, 'f', 0))
@@ -11119,7 +11755,13 @@ void MainWindow::refreshHud(const QString& action) {
                 .arg(landingsSync_)
                 .arg(landingsSuperseded_)
                 .arg(QString::number(landingLatencyMs_, 'f', 1))
-                .arg(QString::number(landingLatencyMaxMs_, 'f', 1));
+                .arg(QString::number(landingLatencyMaxMs_, 'f', 1))
+                .arg(!asyncPlayStartEnabled()
+                         ? QStringLiteral("off")
+                         : QStringLiteral("%1 (%2ms max %3ms)")
+                               .arg(playStartPrerolls_)
+                               .arg(QString::number(playStartPrerollMs_, 'f', 1))
+                               .arg(QString::number(playStartPrerollMaxMs_, 'f', 1)));
 
             // The worker. `cancel` is the number that decides whether
             // cooperative cancellation is worth having: a 100ms walk that is
@@ -11225,17 +11867,19 @@ void MainWindow::refreshHud(const QString& action) {
             // high-water mark: on heavy media the budget cuts a batch of 4 to
             // 1, and `cap 4 last 1` is how that is told apart from a rule that
             // never ran.
-            // Long-GOP reads `bwd` rather than the old flat `GATED` since the
-            // keyframe landing (2026-08-20): backward steps may sample there,
-            // forward never does. `kf-land` is the count of deliveries that
+            // Long-GOP reads `gop` since forward keyframe hops (2026-12): steps
+            // in either direction may sample there. `bwd` is what it reads
+            // under TRACE_SCRUB_GOP_SAMPLE_FWD=0, the August behaviour, where
+            // backward steps may sample and forward never does. `kf-land` is the count of deliveries that
             // actually landed on a keyframe short of their strided target --
             // 0 on intra media and on every unflagged gesture by construction.
             const QString l7f = QString("sample %1 | stride %2 | batch cap %8 last %9 max %10 | skipped %3 over %4 steps | kf-land %11 | ctrl ptr %5 f/s cap %6 f/s | ra-walk %7f/seek")
                 .arg(!scrubSamplingEnabled() ? "OFF"
                      : !videoDecoder_.metadata().intraOnly
                          ? (!scrubGopSampleEnabled() ? "GATED"
-                            : (scrubStride_ > 1 || scrubKfLandings_ > 0) ? "ON-bwd"
-                                                                         : "idle-bwd")
+                            : (scrubStride_ > 1 || scrubKfLandings_ > 0)
+                                ? (scrubGopSampleForwardEnabled() ? "ON-gop" : "ON-bwd")
+                                : (scrubGopSampleForwardEnabled() ? "idle-gop" : "idle-bwd"))
                      : scrubStride_ > 1 ? "ON" : "idle")
                 .arg(scrubStride_)
                 .arg(scrubFramesSkipped_)
@@ -11715,7 +12359,8 @@ int MainWindow::runScrubSelfTest(const QString& clipPath) {
         << (asyncScrubEnabled() ? "on" : "OFF") << " | async landing "
         << (asyncLandingEnabled() ? "on" : "OFF") << " | sampling "
         << (scrubSamplingEnabled() ? "on" : "OFF") << " | gop-sample "
-        << (scrubGopSampleEnabled() ? "on" : "OFF") << " | paint gate "
+        << (scrubGopSampleEnabled() ? "on" : "OFF") << " | gop-fwd "
+        << (scrubGopSampleForwardEnabled() ? "on" : "OFF") << " | paint gate "
         << (scrubPaintGateEnabled() ? "on" : "OFF")
         // The HUD state changes what the run measures, twice over: a visible
         // HUD rebuilds its ~25-line string on every present (measured here as

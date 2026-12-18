@@ -17,6 +17,7 @@
 #include "core/StillImageLoader.h"
 #include "core/ColorTransform.h"
 #include "core/FrameCache.h"
+#include "core/SequenceReadAhead.h"
 #include "core/VideoDecoderFFmpeg.h"
 #include "core/FrameSource.h"
 #include "core/VideoFrameSource.h"
@@ -94,6 +95,36 @@ public:
     // release landed off-target). Slow numbers are the REPORT, never a
     // failure -- capturing them on the affected machine is the whole point.
     int runScrubSelfTest(const QString& clipPath);
+
+    // `Trace.exe --perf-selftest=<media> [--perf-out=<file.json>]
+    //            [--perf-seconds=N] [--perf-legs=a,b,c]`: the machine-readable
+    // baseline. Opens the media, drives the SHIPPING actions (the Play action,
+    // the J shuttle, the arrow-key step, a timeline click, a drag released
+    // into playback) and writes one JSON object per run.
+    //
+    // It exists because every playback figure in this repo was read by eye off
+    // a pixel capture of the dev HUD, which no script can diff. The counters
+    // are the HUD's own -- this serialises them, it does not recompute them --
+    // plus the two things the HUD has never had: DISTRIBUTIONS (handler and
+    // tick-period percentiles, which is where run-to-run inconsistency lives
+    // and where a mean reads clean) and TRANSITION latencies (play-start,
+    // seek-then-play, scrub-release-into-play), which no steady-state counter
+    // reaches. Works on video files and image sequences; the legs that do not
+    // apply to a media kind are recorded as skipped rather than omitted.
+    //
+    // Defined in PerfSelfTest.cpp. Exit 6: the media did not open. Exit 0
+    // otherwise -- slow numbers are the report, exactly as with the scrub
+    // selftest, and the comparison script is what decides pass or fail.
+    //
+    // `legs` naming `soak` runs the LONG-SESSION leg instead of the measured
+    // ones: one process, `soakMinutes` of open / play / seek / step / drag /
+    // shuttle / open-while-playing cycled over `mediaPath` and `soakMedia`,
+    // with the process's memory, handles and threads sampled every cycle. It
+    // is never part of a default run -- it answers "does a session stay
+    // bounded and correct", which no per-leg figure can.
+    int runPerfSelfTest(const QString& mediaPath, const QString& outPath,
+                        double playSeconds, const QStringList& legs,
+                        double soakMinutes = 0.0, const QStringList& soakMedia = {});
 
 protected:
     void keyPressEvent(QKeyEvent* event) override;
@@ -334,6 +365,10 @@ private:
     QString sequenceFramePath(long long frameIndex) const;
     void prefetchNeighbors();
     void prefetchFrameIntoCache(long long frameIndex);
+    // Tell the off-thread reader which frames are wanted next. The read-ahead
+    // form of prefetchNeighbors(): same call sites, no load on this thread.
+    void scheduleSequenceReadAhead();
+    bool sequenceReadAheadActive() const;
     void noteSequenceStride();
     void resetSequenceStride();
     void resetSequencePrefetchCounters();
@@ -1017,6 +1052,9 @@ private:
     trace::core::ViewState viewState_;
     trace::core::StillImageLoader stillLoader_;
     trace::core::FrameCache frameCache_{1};
+    // Image-sequence frames read on worker threads. Idle (no threads at all)
+    // until a sequence asks for a frame; see SequenceReadAhead.h.
+    trace::core::SequenceReadAhead seqReadAhead_;
 
     // STRIDE-AWARE PREFETCH STATE. THE POLICY IS THE SHIPPING DEFAULT as of
     // 2026-08-25, and TRACE_SEQ_PREFETCH_STRIDE=0 is the rollback to the fixed
@@ -1077,6 +1115,10 @@ private:
     // the cost of the policy the HUD exists to judge. The presented frame's
     // own load needs no counter: a cache MISS is exactly that load.
     long long seqPrefetchLoads_ = 0;
+    // Presented frames that came from the off-thread reader rather than from a
+    // load on this thread. A subset of seqCacheHits_: a frame that was already
+    // in memory when the tick asked for it is a hit whoever read it.
+    long long seqReadAheadHits_ = 0;
     // The last jump the gate saw between presented frames, signed. A file
     // holding its budget reads +1; the DWAA sequence over budget reads +3 or
     // +4, which is the single number that says WHY a fixed +-1 window was
@@ -1204,6 +1246,16 @@ private:
     double maxAvSyncMs_ = 0.0;
     long long audioRepeatedFrames_ = 0;  // clock did not advance a whole frame
     long long audioSkippedFrames_ = 0;   // clock ran past the next frame
+    // The A/V lock (TRACE_AV_LOCK, see avLockEnabled()). `audioPrimeHolds_`
+    // counts ticks held at the start of a run while the device had not yet
+    // made sound -- a start delay, deliberately NOT counted as a repeated
+    // frame, because nothing had been presented to repeat. `avLockErrFrames_`
+    // is the loop's own error term at the last tick: how far the audio clock
+    // was past the time of the frame being presented, in frames. Near zero is
+    // locked; its max is the worst sync the run saw.
+    long long audioPrimeHolds_ = 0;
+    double avLockErrFrames_ = 0.0;
+    double avLockErrMaxFrames_ = 0.0;
 
     // The audio clock is a control loop, so reading it used to step it: the HUD
     // and the tick both called the old mutating clockSeconds(), doubling the
@@ -1287,6 +1339,13 @@ private:
     // Frame budget this tick worked to, published for the handler scope guard,
     // which runs before the local is in scope.
     double tickFrameDurationMs_ = 0.0;
+    // Per-tick handler and delivery-period samples for the run, capped like
+    // cadenceGapsMs_ and for its reason: the HUD prints last/avg/max, and a
+    // max says a slow tick happened without saying whether it was one tick or
+    // one in twenty. --perf-selftest reads these for p50/p95/p99. Reserved
+    // once, so the tick never allocates.
+    std::vector<double> handlerSamplesMs_;
+    std::vector<double> periodSamplesMs_;
     long long handlerSamples_ = 0;
     long long handlerOverBudget_ = 0;
     double maxHandlerMs_ = 0.0;
@@ -1557,6 +1616,14 @@ private:
     // the stride as an argument rather than recomputing it, because the two
     // must be decided together: a stride above 1 forces this to 1.
     long long computeScrubBatch(long long gap, long long stride) const;
+    // What one drag step asks the worker for; see planScrubStep().
+    struct ScrubStepPlan {
+        long long target = -1;
+        long long batch = 1;
+        bool keyframeLand = false;
+        long long keyframeFloor = -1;
+    };
+    ScrubStepPlan planScrubStep(long long from, long long pointer) const;
     bool suppressSliderSignal_ = false;
     // Set when a playback run stopped because there was nothing further to
     // show -- either the playhead reached the last frame, or the decoder ran
@@ -1613,12 +1680,52 @@ private:
     // Which gesture is outstanding matters, because each has a different thing
     // to do once the frame is on screen: a release restores the play intent, a
     // step reverts the playhead if the decode failed, a press does neither.
-    enum class LandingKind { None, ScrubPress, ScrubRelease, Step };
+    //
+    // PlayStart is the pre-roll: Play was pressed with the decoder somewhere
+    // other than the playhead, and the run starts when this lands. See
+    // beginPlayStartPreroll().
+    enum class LandingKind { None, ScrubPress, ScrubRelease, Step, PlayStart };
     // Post the exact frame to the worker. Returns true if it was posted, in
     // which case the caller returns and the completion runs from
     // onScrubResult(); false means the synchronous landing must be taken, which
     // is every non-video path, a storage-busy re-entry, and TRACE_ASYNC_LANDING=0.
-    bool requestExactFrameAsync(long long frame, int direction, LandingKind kind);
+    bool requestExactFrameAsync(long long frame, int direction, LandingKind kind,
+                                bool forceDecode = false);
+
+    // THE PLAY-START PRE-ROLL. Ordinary playback decodes on this thread, and
+    // its first tick pays for wherever the decoder was left: after a
+    // cache-served step or landing that is a seek and a GOP walk INSIDE the
+    // tick handler, with the audio it has just started running on without it.
+    // When the decoder says the first tick would not be cheap
+    // (VideoDecoderFFmpeg::playbackStartNeedsPreroll), the playhead frame is
+    // decoded on the worker first -- for real, never from the cache -- and the
+    // run's audio and timeline start when it lands. Same walk, same frames,
+    // off the UI thread and in front of the clock instead of behind it.
+    //
+    // Returns true if a pre-roll was posted, in which case startPlaybackRun()
+    // returns and finishPlayStartPreroll() completes the start.
+    // TRACE_ASYNC_PLAYSTART=0 restores the synchronous start.
+    bool beginPlayStartPreroll(int direction);
+    void finishPlayStartPreroll();
+    // "A run is starting", so the intent is part of it: K during a pre-roll
+    // clears the intent and leaves the landing to finish as a plain re-landing,
+    // and the Space after that K has to START playback rather than be read as
+    // a pause of a run that no longer exists.
+    bool playStartPending() const {
+        return userPlayIntent_ && landingPending_ && landingKind_ == LandingKind::PlayStart;
+    }
+    // Set for the duration of the startPlaybackRun() that follows a pre-roll,
+    // so one start pre-rolls at most once: a decode that failed must fall
+    // through to the synchronous start and its own error handling rather than
+    // ask again for ever.
+    bool playStartPrerolled_ = false;
+    // A pre-roll was superseded by something that did not end the run. See
+    // resumeStrandedPlayStart().
+    bool playStartStranded_ = false;
+    void resumeStrandedPlayStart();
+    long long playStartPrerolls_ = 0;
+    double playStartPrerollMs_ = 0.0;
+    double playStartPrerollMaxMs_ = 0.0;
     // Present the landed frame and run whatever the gesture owed. Called from
     // the onScrubResult drain loop; the reclaim and the completion action run
     // after the loop, because reclaimDecoder() clears the result queue it is

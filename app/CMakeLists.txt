@@ -203,6 +203,7 @@ add_executable(Trace WIN32
   ../src/main.cpp
   ../src/app/MainWindow.h
   ../src/app/MainWindow.cpp
+  ../src/app/PerfSelfTest.cpp
   ../src/app/ShortcutTable.h
   ../src/app/ShortcutTable.cpp
   ../src/app/MediaShare.h
@@ -260,6 +261,7 @@ add_executable(Trace WIN32
   ../src/core/ParallelBands.h
   ../src/core/StillImageLoader.h
   ../src/core/SeqProfile.cpp
+  ../src/core/SequenceReadAhead.cpp
   ../src/core/StillImageLoader.cpp
   ../src/core/SequenceDescriptor.h
   ../src/core/SequenceParser.h
