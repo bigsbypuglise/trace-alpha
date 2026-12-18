@@ -34,7 +34,10 @@ param(
     # own offset from the first frame would absorb a genuine 48-frame landing
     # bug into it. Declaring it HERE, once, is the difference between a known
     # constant and a guess.
-    [hashtable]$BurnInOffsets = @{ 'h264_1080p_editlist' = 48 }
+    [hashtable]$BurnInOffsets = @{ 'h264_1080p_editlist' = 48 },
+    # Passed through to mp4accuracy.ps1; see the note on it there.
+    [switch]$HudOff,
+    [switch]$Maximize
 )
 
 $ErrorActionPreference = 'Continue'
@@ -57,6 +60,8 @@ foreach ($c in $clips) {
     Write-Host "=== $name ===" -ForegroundColor Cyan
     $a = @{ Clip = $c }
     if ($Exe) { $a.Exe = $Exe }
+    if ($HudOff) { $a.HudOff = $true }
+    if ($Maximize) { $a.Maximize = $true }
     if ($BurnInOffsets.ContainsKey($name)) {
         $a.BurnInOffset = [int]$BurnInOffsets[$name]
         Write-Host ("    burn-in offset {0} declared for this clip" -f $a.BurnInOffset)

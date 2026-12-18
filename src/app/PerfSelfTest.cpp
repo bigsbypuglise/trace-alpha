@@ -647,7 +647,7 @@ int MainWindow::runPerfSelfTest(const QString& mediaPath, const QString& outPath
                     }
                     if (trace.size() < 24) trace.append(e);
                 }
-                return now >= 600.0 || !playTimer_.isActive();
+                return now >= 600.0;
             }, 700.0);
         }
         o["start_trace"] = trace;

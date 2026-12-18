@@ -54,6 +54,11 @@ $ErrorActionPreference = 'Stop'
 # a param default when the script is started with `powershell -File` (the trap
 # scrubsweep.ps1 already records).
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+# `powershell -File perfmatrix.ps1 -Only a,b` delivers ONE string "a,b", not two
+# (the array-flattening trap restart.ps1 and tickstall.ps1 already record), and
+# a single unmatched label would then read as "no rows". Split here so both
+# invocation styles mean the same thing.
+$Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 if (-not $Exe) { $Exe = Join-Path $here '..\..\build\app\Release\Trace.exe' }
 if (-not $Manifest) { $Manifest = Join-Path $here 'perf-manifest.json' }
 $Exe = (Resolve-Path $Exe).Path

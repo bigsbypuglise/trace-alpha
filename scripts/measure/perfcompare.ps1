@@ -35,7 +35,13 @@ param(
     [ValidateSet('changes', 'regressions', 'all')][string]$Show = 'changes',
     [double]$TolScale = 1.0,
     [string]$Csv = '',
-    [switch]$Force
+    [switch]$Force,
+    # Compare only the files BOTH results contain. Without it a file in the base
+    # that the new run lacks is a failure, which is right for a regression gate
+    # and wrong for an A/B taken on a handful of files against a full baseline.
+    # The verdict line says how many base files were left out, so a subset
+    # cannot pass for the whole matrix.
+    [switch]$Subset
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,7 +55,11 @@ $n = Read-Result $New
 
 # name, direction, abs tolerance, rel tolerance.  direction: lower | higher
 $specs = @(
-    @('open.first_paint_cold_ms',        'lower',  25.0, 0.25),
+    # The first open of a process pays the app's own cold start (shader
+    # creation, font load) on top of the file. Two runs of ONE binary on the 4K
+    # H.264 clip read 241 and 471ms, so the bar is wide on purpose: it catches a
+    # cold open that doubled and stays quiet about the noise.
+    @('open.first_paint_cold_ms',        'lower', 250.0, 1.00),
     @('open.first_paint_warm_ms',        'lower',  20.0, 0.20),
     @('play.pct_realtime',               'higher',  1.0, 0.0),
     @('play.pct_media',                  'higher',  1.5, 0.0),
@@ -60,7 +70,9 @@ $specs = @(
     @('play.tick_stall',                 'lower',   0.0, 0.0),
     @('play.gap_long',                   'lower',   1.0, 0.25),
     @('play.first_present_ms',           'lower',  10.0, 0.25),
-    @('play.start_call_ms',              'lower',   8.0, 0.30),
+    # Dominated by the audio device's own priming wait, which spans 12-30ms run
+    # to run on one binary.
+    @('play.start_call_ms',              'lower',  20.0, 0.50),
     @('play.handler_first_ms',           'lower',   3.0, 0.30),
     @('play.handler_ms.p50',             'lower',   0.5, 0.20),
     @('play.handler_ms.p95',             'lower',   0.7, 0.20),
@@ -178,9 +190,23 @@ function Flatten-Rep($rep) {
     if ($rep.scrub) {
         foreach ($sl in @($rep.scrub)) {
             $k = "scrub$($sl.leg)"
+            # A LEG THE DECODER CANNOT FOLLOW AT ALL HAS NO STABLE END STATE.
+            # Leg 4 throws the pointer every 150ms; on a file whose every
+            # backward step is a 300ms walk from the head of a single GOP the
+            # decoder presents four frames in the whole leg (supply ~3%), and
+            # how late the last one lands is decided by which walk happened to
+            # be in flight when the hand stopped. Measured on ONE binary: five
+            # runs read 9-16ms; the same binary with 12 decode threads read 0
+            # five times; a build whose walks were 7% faster read ~320 four
+            # times in five. That is a phase, not a property, and a bar on it
+            # fails correct builds. The end-lag and hitch figures of a leg are
+            # therefore compared only when that leg's supply was at least 25%.
+            $starved = ($null -ne $sl.supply_pct) -and ([double]$sl.supply_pct -lt 25.0)
             foreach ($f in 'behind_end', 'p2p_end_ms', 'hitch', 'release_ms', 'ui_gap_max_ms') {
                 $v = $sl.$f
-                if ($null -ne $v) { $m["$k.$f"] = [double]$v }
+                if ($null -eq $v) { continue }
+                if ($starved -and $f -in 'p2p_end_ms', 'hitch', 'behind_end') { continue }
+                $m["$k.$f"] = [double]$v
             }
             if ($sl.result -ne 'PASS') { $hard += "$k leg $($sl.result)" }
             if ($null -ne $sl.delta -and [double]$sl.delta -ne 0) { $hard += "$k release delta $($sl.delta)" }
@@ -236,10 +262,12 @@ foreach ($r in @($n.results)) { $newByLabel[$r.label] = $r }
 
 $rowsOut = New-Object System.Collections.Generic.List[object]
 $regressions = 0; $improvements = 0; $hardFails = 0; $missing = 0; $compared = 0
+$skippedBase = 0
 
 foreach ($br in @($b.results)) {
     if ($br.missing) { continue }
     if (-not $newByLabel.ContainsKey($br.label)) {
+        if ($Subset) { $skippedBase++; continue }
         $missing++
         $rowsOut.Add([pscustomobject]@{ label = $br.label; metric = '(file)'; base = ''; new = ''; change = ''; verdict = 'MISSING' })
         continue
@@ -284,6 +312,10 @@ if ($Csv) { $rowsOut | Export-Csv -LiteralPath $Csv -NoTypeInformation }
 
 Write-Host ("compared {0} metric values over {1} files: {2} regressed, {3} improved, {4} hard failures, {5} files missing" -f `
     $compared, @($b.results).Count, $regressions, $improvements, $hardFails, $missing)
+if ($Subset) {
+    Write-Host ("SUBSET comparison: {0} of the base's {1} files are not in the new result and were NOT compared." -f `
+        $skippedBase, @($b.results).Count)
+}
 if ($compared -eq 0) {
     # A comparison that compared nothing finds no regressions. That is this
     # project's "0 of 0" failure, and it must not read as a pass.
