@@ -267,12 +267,18 @@ void TopChrome::setFadeOpacity(double opacity01) {
     applyLayeredAlpha(alpha);
 }
 
+bool TopChrome::windowsTransparencyEffectsOn() {
+    return windowsTransparencyCache() != 0;
+}
+
 void TopChrome::onSystemAppearanceChanged() {
-    if (!fadeEnabled()) return;
+    // The cache is refreshed BEFORE the fade gate, not after it: the volume
+    // flyout reads the same answer and is not governed by TRACE_TOPCHROME_FADE.
     const int was = windowsTransparencyCache();
     const int now = readWindowsTransparency();
     if (now == was) return;
     windowsTransparencyCache() = now;
+    if (!fadeEnabled()) return;
     // Reapply only if the EFFECTIVE ceiling moved -- absent and on are both on,
     // so a value appearing where there was none changes the reading without
     // changing the picture. A settled strip has no next animation tick, so the

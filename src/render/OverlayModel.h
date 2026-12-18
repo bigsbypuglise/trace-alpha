@@ -115,6 +115,27 @@ public:
     // tree) and this model must give the same answer.
     static bool volumeSliderEnabled();
 
+    // WHICH volume control: the vertical flyout above the speaker (design
+    // option 1a, 2026-12-18) or the inline slider beside it (option 1b,
+    // 2026-08-20). The flyout is the default; TRACE_VOLUME_FLYOUT=0 restores
+    // the inline slider exactly, and TRACE_VOLUME_SLIDER=0 still removes the
+    // volume control altogether -- so this is false whenever that one is.
+    // Static and read once for the same reason: the model, the HUD and the
+    // accessibility description must all describe the same control.
+    static bool volumeFlyoutEnabled();
+    // True while the flyout is on screen. Asked by the host for one thing:
+    // Escape closes an open flyout BEFORE it means anything else.
+    bool volumeFlyoutOpen() const { return volumeFlyoutEnabled() && volumeExpanded_; }
+    // Closes the flyout if it is open and says whether it was. The host's
+    // Escape route; a click outside and the idle timer close it from inside.
+    bool closeVolumeFlyout();
+    // Whether Windows' "transparency effects" setting is on. The flyout's
+    // panel is the design's translucent fill when it is and the design's own
+    // solid fallback when it is not -- the same rule the top strip follows,
+    // answered by the same registry read (the host passes it in; this layer
+    // reads no registry). Changing it re-rasterises the atlas, nothing else.
+    void setTransparencyEffects(bool on);
+
     void setSurfaceSize(QSize devicePixels);
     // Device pixels of the surface's TOP EDGE that the transient top chrome
     // covers (UI redesign roadmap step 7), or 0 when there is no such chrome.
@@ -321,12 +342,16 @@ private:
     // definition, shared by regionAt() and controlRects().
     QRectF trackHitRect() const;
     // Same rule for the volume slider: the drawn track is a 4px hairline, the
-    // hit band is the strip's height. Empty while collapsed.
+    // hit band is the strip's height. Empty while collapsed. In flyout mode it
+    // is the whole flyout panel while open -- the region that responds.
     QRectF volumeHitRect() const;
-    // Expand the slider (idempotent) and restart its idle-collapse timer.
+    // Expand the slider / open the flyout (idempotent) and restart its
+    // idle-collapse timer.
     void expandVolume();
     void collapseVolume();
-    double volumeFractionAt(int x) const;
+    // The level a pointer position asks for: along x on the inline slider,
+    // up the track on the flyout (bottom is 0).
+    double volumeFractionAt(int x, int y) const;
     void startAnimation();
     void tickAnimation();
     // Pushes the top chrome's shown/hidden state at the host, on transitions
@@ -373,6 +398,17 @@ private:
     QRectF aRewind_, aFfwd_;
     QRectF aVolume_, aVolumeMuted_, aVolumeOpen_, aLoop_, aLoopOn_, aFullscreen_,
         aExitFullscreen_, aShare_;
+    // THE FLYOUT'S CELLS (option 1a). The low-level glyph; the speaker's
+    // "active" plate while the flyout is open (white 0.08, the README's own
+    // figure, baked like the hover plates); the panel as a top cap, a band of
+    // identical rows and a bottom cap -- the middle is tiled from the band
+    // 1:1, never stretched; the
+    // 12px thumb with its shadow in the cell; and the ten digits the readout
+    // is composed from, so the number changes by choosing SOURCE RECTS and
+    // never by re-rasterising anything.
+    QRectF aVolumeLow_, aPlateUtilActive_;
+    QRectF aFlyTop_, aFlyMidSample_, aFlyBottom_, aFlyThumb_;
+    QRectF aDigit_[10];
     // The volume slider's thumb: an 11px plain white dot (the package's spec),
     // NOT the timeline's ringed 13px thumb -- a shared cell would tie the two
     // controls' art together for no reason.
@@ -401,6 +437,12 @@ private:
     // rect and the layout revision move together and the accessibility proxy
     // follows for free.
     QRectF dVolume_;
+    // The flyout's panel, its drawn 4px track and its readout line, laid out
+    // whenever the flyout is the selected control -- open or not, because
+    // nothing on the strip moves when it opens. Whether it is ON SCREEN is
+    // volumeExpanded_; these are only where it would be. Empty when the
+    // inline slider is selected, or when the surface is too short to hold it.
+    QRectF dFlyout_, dFlyoutTrack_, dFlyoutReadout_;
     // The two readout cells. Empty when the strip is too narrow to carry them
     // -- see layout()'s elision -- which is also how buildFrame knows not to
     // draw them.
@@ -469,8 +511,12 @@ private:
     // Whether the inline slider is out. Layout state, not paint state: layout()
     // reads it, so expanding and collapsing re-lay the strip and bump
     // layoutRevision_, which is what re-syncs the accessibility proxies.
+    // In flyout mode the same flag means "the flyout is open", and layout()
+    // does NOT read it: opening moves no control, so only the layout REVISION
+    // is bumped, to re-sync the proxy that follows the flyout's rect.
     bool volumeExpanded_ = false;
     QTimer volumeCollapseTimer_;
+    bool transparencyEffects_ = true;
     // Mirrors what the host was last told, so reveal() on every pointer move
     // does not call across the hook once per move to say the same thing. The
     // chrome mirror is the same idea and exists for the same reason: showing a

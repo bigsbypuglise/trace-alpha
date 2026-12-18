@@ -1,4 +1,7 @@
 # The inline volume slider (Trace_AudioSlider package, option 1b, 2026-08-20).
+# SINCE 2026-12-18 THIS IS THE ROLLBACK, NOT THE DEFAULT: the vertical flyout
+# (option 1a) ships on and volumeflyout.ps1 measures it. This script selects
+# the inline slider itself (TRACE_VOLUME_FLYOUT=0) on every launch.
 #
 # -Mode on   : the feature. Hover the speaker -> the slider slides out (accent
 #              pixels appear between Mute and Loop); wheel over the speaker
@@ -57,7 +60,12 @@ if (Test-Path $scratchIni) { Remove-Item $scratchIni -Force }
 # viewer, so with it shown the strip is not at the client bottom and every
 # geometry-derived aim here lands on HUD text -- exactly what this script's
 # first run did. The vol token is read from a final capture after pressing H.
-$envs = @("TRACE_NO_AUDIO=0", "TRACE_HUD=0", "TRACE_SETTINGS_FILE=$scratchIni")
+# TRACE_VOLUME_FLYOUT=0 ALWAYS: this script measures the INLINE slider (option
+# 1b), which stopped being the default on 2026-12-18 when the vertical flyout
+# (option 1a) took over. Without the knob every leg here would hover the
+# speaker, find no slider beside it and fail a correct build.
+# volumeflyout.ps1 is the flyout's own check.
+$envs = @("TRACE_NO_AUDIO=0", "TRACE_HUD=0", "TRACE_SETTINGS_FILE=$scratchIni", "TRACE_VOLUME_FLYOUT=0")
 if ($Mode -eq "off") { $envs += "TRACE_VOLUME_SLIDER=0" }
 $envs += $ExtraEnv
 # Park the cursor away from where the strip will be BEFORE launching: a

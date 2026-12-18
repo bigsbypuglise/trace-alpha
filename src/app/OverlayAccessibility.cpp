@@ -309,9 +309,17 @@ OverlayAccessibility::OverlayAccessibility(QWidget* host,
     if (trace::render::OverlayModel::volumeSliderEnabled()) {
         list.insert(list.begin() + 4,
                     Spec{Region::Volume, nullptr, QT_TR_NOOP("Volume"),
-                         QT_TR_NOOP("Audio volume. Slides out beside Mute while the "
-                                    "pointer is over it; scrolling the mouse wheel over "
-                                    "the Mute button adjusts the level."),
+                         // One proxy, described for whichever control is
+                         // selected: the description is the only place a
+                         // screen-reader user learns where the slider is.
+                         trace::render::OverlayModel::volumeFlyoutEnabled()
+                             ? QT_TR_NOOP("Audio volume. Opens above the Mute button "
+                                          "while the pointer is over it; scrolling the "
+                                          "mouse wheel over the Mute button adjusts the "
+                                          "level, and Escape closes it.")
+                             : QT_TR_NOOP("Audio volume. Slides out beside Mute while the "
+                                          "pointer is over it; scrolling the mouse wheel over "
+                                          "the Mute button adjusts the level."),
                          QAccessible::Slider});
     }
 

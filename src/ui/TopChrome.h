@@ -137,6 +137,11 @@ public:
     // the setting used to gate the painted blur and now gates the resting
     // alpha, which is the same promise kept by a different mechanism.
     void onSystemAppearanceChanged();
+    // The same cached answer, for the one other surface that follows the
+    // setting: the volume flyout's panel. Absent counts as on, as above. Valid
+    // after onSystemAppearanceChanged() has run for a change, so the host asks
+    // it immediately after calling that.
+    static bool windowsTransparencyEffectsOn();
 
     // What the strip's resting alpha is ACTUALLY doing, for the dev HUD:
     // "a215", "opaque (windows)", "a128 (env)" or "opaque (fade off)".
