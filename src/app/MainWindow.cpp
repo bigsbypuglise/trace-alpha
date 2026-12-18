@@ -302,6 +302,53 @@ bool scrubPaintGateEnabled() {
     return on;
 }
 
+// The off-thread sequence reader's defaults (SequenceReadAhead.h). Both are
+// overridable -- TRACE_SEQ_READAHEAD_WORKERS, TRACE_SEQ_READAHEAD_MB.
+//
+// TWO WORKERS, AND NOT MORE, BECAUSE ONE READ ALREADY USES THE WHOLE MACHINE.
+// OpenImageIO decodes an EXR's scanline chunks on its own thread pool: one frame
+// of the 27-channel DWAA sequence is 186ms of single-core work that it finishes
+// in ~40ms on 16 cores (scripts/measure/exrprobe --parallel). So readers do not
+// multiply throughput the way decoder threads do -- measured on that file, one
+// reader manages 24.4 frames a second, two 28.8, three 29.3, eight 27.5, and
+// four separate PROCESSES 28.8 between them. The second worker buys the overlap
+// between one read finishing and the next starting; a third buys nothing and
+// holds another frame of memory.
+constexpr int kSeqReadAheadDefaultWorkers = 2;
+constexpr int kSeqReadAheadDefaultMb = 512;
+
+// Longest the UI thread waits for a read that is already in flight before
+// loading the frame itself. A read is tens of milliseconds on local storage;
+// the bound exists for storage that is not.
+constexpr int kSeqReadAheadWaitMs = 4000;
+
+// OFF-THREAD SEQUENCE READS. TRACE_SEQ_READAHEAD=0 is the rollback and restores
+// the synchronous loads exactly.
+//
+// It stands down under TRACE_SEQ_PROFILE=1 as well: that instrument times the
+// SYNCHRONOUS loader with unsynchronised counters, so running it beside worker
+// threads would both race and measure a path that is no longer the one in use.
+// The label on the HUD says which of the two is in force.
+bool seqReadAheadEnabled() {
+    static const bool on = [] {
+        const QByteArray v = qgetenv("TRACE_SEQ_READAHEAD");
+        if (!v.isEmpty() && v == "0") return false;
+        if (trace::core::seqprofile::enabled()) return false;
+        return true;
+    }();
+    return on;
+}
+
+QString seqReadAheadLabel() {
+    static const QString label = [] {
+        const QByteArray v = qgetenv("TRACE_SEQ_READAHEAD");
+        if (!v.isEmpty() && v == "0") return QStringLiteral("off (env)");
+        if (trace::core::seqprofile::enabled()) return QStringLiteral("off (profile)");
+        return v.isEmpty() ? QStringLiteral("on") : QStringLiteral("on (env)");
+    }();
+    return label;
+}
+
 // Whether the EXACT landing -- a groove click, a slider release, a frame step --
 // is decoded on the worker instead of on the UI thread. Default on;
 // TRACE_ASYNC_LANDING=0 restores the synchronous landing in the same binary and
@@ -937,6 +984,17 @@ MainWindow::MainWindow() {
     // rather than at first use so the timeline covers startup and every
     // later gesture with no first-gesture special case.
     msgLogInstall();
+    // The off-thread sequence reader's size. No thread is started here -- the
+    // workers come up on the first frame a sequence asks for -- so a session
+    // that never opens one pays nothing for these two numbers.
+    {
+        bool okWorkers = false, okMb = false;
+        const int workers = qEnvironmentVariableIntValue("TRACE_SEQ_READAHEAD_WORKERS", &okWorkers);
+        const int mb = qEnvironmentVariableIntValue("TRACE_SEQ_READAHEAD_MB", &okMb);
+        seqReadAhead_.configure(okWorkers ? workers : kSeqReadAheadDefaultWorkers,
+                                static_cast<long long>(okMb ? mb : kSeqReadAheadDefaultMb)
+                                    * 1024LL * 1024LL);
+    }
     setWindowTitle("Trace");
     setAcceptDrops(true);
     // The dev HUD ships hidden (UI roadmap step 2); `H` toggles it. TRACE_HUD=1
@@ -4215,6 +4273,9 @@ void MainWindow::releaseCurrentMedia() {
     endShuttleRun(/*landExactly=*/false);
     reclaimDecoder();
     scrubWorker_.stop();
+    // The off-thread sequence reader lets go of the outgoing media too. A read
+    // still running finishes into nothing; none of it can reach the next file.
+    seqReadAhead_.setSource(QStringList{}, QString{});
     playTimer_.stop();
     stopAudio();
     userPlayIntent_ = false;
@@ -4848,6 +4909,8 @@ void MainWindow::applyExrPass(int index, const char* reason) {
 
     stillLoader_.setPreferredPass(passes[static_cast<std::size_t>(index)].layer);
     frameCache_.clear();
+    // Every frame the off-thread reader holds or is reading is the OLD pass.
+    seqReadAhead_.setPreferredPass(passes[static_cast<std::size_t>(index)].layer);
     // The new pass gets its own Normalise range, measured from its first frame.
     // Explicit because two passes can share a mapping -- setDisplayMap() only
     // drops the pin when the MAPPING changes, and two position passes would
@@ -7314,6 +7377,20 @@ bool MainWindow::openPath(const QString& path) {
     if (item.kind != MediaKind::VideoFile) openedFileBytes_ = fi.size();
     frameCache_.clear();
     frameCache_.setWindowCenter(playback_.state().currentFrame);
+    // The off-thread reader follows the media: a sequence hands it the frame
+    // list, anything else hands it nothing, and either way every result it
+    // held for the previous media is dropped and every read still running for
+    // it is made stale.
+    {
+        QStringList readAheadPaths;
+        if (item.kind == MediaKind::ImageSequence && item.sequence.has_value()
+            && seqReadAheadEnabled()) {
+            const long long n = static_cast<long long>(item.sequence->frames.size());
+            readAheadPaths.reserve(static_cast<int>(n));
+            for (long long i = 0; i < n; ++i) readAheadPaths.push_back(sequenceFramePath(i));
+        }
+        seqReadAhead_.setSource(readAheadPaths, stillLoader_.preferredPass());
+    }
 
     // After frameSource_ exists and before the first HUD refresh. Parsing the
     // start timecode here rather than per refresh is the difference between one
@@ -7549,7 +7626,29 @@ bool MainWindow::loadCurrentFrame(QString& error, trace::core::VideoDecoderFFmpe
 
     if (currentMedia_->kind == MediaKind::ImageSequence) {
         frameCache_.setWindowCenter(frameIndex);
-        const auto cached = frameCache_.get(frameIndex);
+        auto cached = frameCache_.get(frameIndex);
+        // NOT IN THE WINDOW CACHE: ask the off-thread reader before loading it
+        // here. A frame it already holds costs nothing; one it is in the middle
+        // of reading costs the remainder of that read. One that is still only
+        // QUEUED goes to the front and waits for a worker to come free, so its
+        // worst case is the remainder of a read already running PLUS its own --
+        // more than a load from scratch, and accepted, because starting a third
+        // read beside two running ones is slower still (one read already uses
+        // every core). A frame it was never asked for comes back empty at once
+        // and takes the synchronous path below, unchanged -- that is every
+        // random access.
+        //
+        // currentImage_ must already describe this sequence, because a hit
+        // reuses its pass list (see below); it does after the first load, and
+        // the first load after an open or a pass change is always synchronous
+        // since both clear the reader.
+        if (!cached.has_value() && currentImage_.has_value() && sequenceReadAheadActive()) {
+            cached = seqReadAhead_.take(frameIndex, kSeqReadAheadWaitMs);
+            if (cached.has_value()) {
+                ++seqReadAheadHits_;
+                frameCache_.put(*cached);
+            }
+        }
         trace::core::seqprofile::bump(cached.has_value()
                                           ? trace::core::seqprofile::Stage::CacheHit
                                           : trace::core::seqprofile::Stage::CacheMiss);
@@ -7830,6 +7929,8 @@ void MainWindow::resetSequencePrefetchCounters() {
     seqPrefetchDeclined_ = 0;
     seqPrefetchLegacy_ = 0;
     seqPrefetchLoads_ = 0;
+    seqReadAheadHits_ = 0;
+    seqReadAhead_.resetCounters();
 }
 
 // WHICH POLICY IS IN FORCE, AND WHETHER A KNOB SAID SO.
@@ -7908,7 +8009,7 @@ QString MainWindow::sequencePrefetchHudLine() const {
     const QString dir = seqUnitDir_ == 0
         ? QStringLiteral("--")
         : QString("%1%2").arg(seqUnitDir_ > 0 ? "+" : "").arg(seqUnitDir_);
-    return QString("seq-prefetch %1 | last-stride %2 | gate run %3/%4 dir %5 warm %6/%7"
+    const QString base = QString("seq-prefetch %1 | last-stride %2 | gate run %3/%4 dir %5 warm %6/%7"
                    " | issued %8 decl %9 legacy %10 | cache hit %11 miss %12 (%13)"
                    " | loads %14/%15 = %16/frame")
         .arg(seqPrefetchPolicyLabel())
@@ -7927,6 +8028,29 @@ QString MainWindow::sequencePrefetchHudLine() const {
         .arg(loads)
         .arg(presented)
         .arg(perFrame);
+    // THE OFF-THREAD READER, ON THE SAME LINE AS THE POLICY IT REPLACES. With it
+    // on, `issued/decl/legacy` stay at 0 and `loads` counts only the frames
+    // this thread still had to read itself -- a random access, or a frame the
+    // reader had not been asked for. `ra hit` is presented frames it supplied,
+    // `wait` is how many of those the tick had to block for and for how long:
+    // a healthy run reads many hits and few, short waits.
+    const trace::core::SequenceReadAhead::Stats ra = seqReadAhead_.stats();
+    return base + QString(" | ra %1 w%2 hit %3 wait %4 (%5ms max %6ms) read %7ms max %8ms"
+                          " | held %9 (%10MB of %11) fly %12 q %13 drop %14")
+        .arg(seqReadAheadLabel())
+        .arg(ra.workers)
+        .arg(seqReadAheadHits_)
+        .arg(ra.waited)
+        .arg(ra.waited > 0 ? ra.waitMsTotal / static_cast<double>(ra.waited) : 0.0, 0, 'f', 1)
+        .arg(ra.waitMsMax, 0, 'f', 1)
+        .arg(ra.loadMsAvg, 0, 'f', 1)
+        .arg(ra.loadMsMax, 0, 'f', 1)
+        .arg(ra.readyCount)
+        .arg(static_cast<double>(ra.readyBytes) / (1024.0 * 1024.0), 0, 'f', 0)
+        .arg(static_cast<double>(ra.budgetBytes) / (1024.0 * 1024.0), 0, 'f', 0)
+        .arg(ra.inFlight)
+        .arg(ra.queued)
+        .arg(ra.droppedStale + ra.droppedUnwanted + ra.evicted);
 }
 
 // Load one frame into the cache, or do nothing if it is already there or out of
@@ -7957,9 +8081,97 @@ void MainWindow::prefetchFrameIntoCache(long long idx) {
     frameCache_.put(cf);
 }
 
+// How far ahead of the playhead the reader may run, as a COUNT. The byte budget
+// usually binds first (SequenceReadAhead::affordableDepth); this is the ceiling
+// for small frames, where bytes would allow dozens and dozens would only be
+// work thrown away at the first seek.
+static int seqReadAheadMaxDepth() {
+    static const int n = [] {
+        bool ok = false;
+        const int v = qEnvironmentVariableIntValue("TRACE_SEQ_READAHEAD_DEPTH", &ok);
+        return std::clamp(ok ? v : 6, 1, 32);
+    }();
+    return n;
+}
+
+bool MainWindow::sequenceReadAheadActive() const {
+    return seqReadAheadEnabled() && seqPrefetchEnabled()
+        && currentMedia_.has_value() && currentMedia_->kind == MediaKind::ImageSequence
+        && seqReadAhead_.hasSource();
+}
+
+// WHICH FRAMES, IN WHAT ORDER.
+//
+// PLAYING: the frames ahead of the playhead in the direction of travel,
+// nearest first, as many as the byte budget allows. Consecutive, whatever the
+// observed stride: a sequence holding its budget presents every one of them,
+// and one that is skipping needs SOME frame of the next few -- which a
+// consecutive run always contains, where a prediction of the exact stride is
+// right only when the stride is steady. Frames behind the playhead are
+// released at once.
+//
+// PAUSED: the frame on either side, which is what a step wants and exactly what
+// the synchronous window loaded -- except that neither load now happens on this
+// thread, so a click or a step no longer pays for two frames it did not ask to
+// see.
+void MainWindow::scheduleSequenceReadAhead() {
+    const long long current = playback_.state().currentFrame;
+    const long long maxFrame = playback_.state().maxFrame;
+    std::vector<long long> frames;
+    long long keepLo = current;
+    long long keepHi = current;
+    // MID-DRAG: nothing speculative at all. The pointer is about to be
+    // somewhere else, so a neighbour read now is a frame nobody will look at --
+    // and it is not free, because one EXR read already occupies every core
+    // (see kSeqReadAheadDefaultWorkers): two of them running beside the load
+    // the next pointer position needs would slow the one read that matters.
+    // The release goes through the same call with the slider up and asks for
+    // the neighbours then.
+    if (timelineSlider_ && timelineSlider_->isSliderDown()) {
+        seqReadAhead_.want(frames, current, current);
+        return;
+    }
+    if (playTimer_.isActive()) {
+        const int dir = playback_.state().mode == PlaybackMode::PlayingReverse ? -1 : 1;
+        const int depth = seqReadAhead_.affordableDepth(seqReadAheadMaxDepth());
+        frames.reserve(static_cast<std::size_t>(depth));
+        for (int k = 1; k <= depth; ++k) {
+            const long long f = current + static_cast<long long>(dir) * k;
+            if (f < 0 || f > maxFrame) break;
+            frames.push_back(f);
+        }
+        // (`far` is a macro in the Windows headers.)
+        const long long farthest = current + static_cast<long long>(dir) * depth;
+        keepLo = std::min(current, farthest);
+        keepHi = std::max(current, farthest);
+    } else {
+        // Not a neighbour the window cache already holds. Stepping forward
+        // leaves the frame just shown in that cache, and asking the reader for
+        // it again would decode it a second time, beside -- and competing with
+        // -- the one read the next step is actually waiting on.
+        const auto wanted = [&](long long f) {
+            return f >= 0 && f <= maxFrame && !frameCache_.get(f).has_value();
+        };
+        if (wanted(current + 1)) frames.push_back(current + 1);
+        if (wanted(current - 1)) frames.push_back(current - 1);
+        keepLo = current - 1;
+        keepHi = current + 1;
+    }
+    seqReadAhead_.want(frames, keepLo, keepHi);
+}
+
 void MainWindow::prefetchNeighbors() {
     if (!seqPrefetchEnabled()) return;
     if (!currentMedia_.has_value() || currentMedia_->kind != MediaKind::ImageSequence) return;
+
+    // With the off-thread reader in force this function loads nothing: it says
+    // what is wanted and returns. The stride gate below exists to stop the
+    // SYNCHRONOUS window spending UI-thread time on frames that will not be
+    // shown, and there is no UI-thread time left to spend.
+    if (sequenceReadAheadActive()) {
+        scheduleSequenceReadAhead();
+        return;
+    }
 
     const long long current = playback_.state().currentFrame;
 
@@ -8593,6 +8805,15 @@ void MainWindow::beginPlaybackTimeline() {
     presentSlotLatencyMs_ = 0.0;
     presentRephaseCount_ = 0;
     playTimer_.start();
+    // A sequence run asks for its first frames NOW rather than after its first
+    // present. While paused the off-thread reader holds one frame either side;
+    // a run wants a line of them ahead, and the tick only says so once it has
+    // presented something -- which left the second and fourth frames of every
+    // start waiting on reads that had only just been asked for (measured:
+    // doubled gaps at presented frames 2 and 4 on the 27-channel sequence).
+    // The timer is active as of the line above, so this takes the playing
+    // branch and the direction of the run being started.
+    if (sequenceReadAheadActive()) scheduleSequenceReadAhead();
 }
 
 // ---- Reverse shuttle --------------------------------------------------------

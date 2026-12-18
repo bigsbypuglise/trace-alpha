@@ -9,14 +9,126 @@
 #include <OpenImageIO/imageio.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
+// --parallel <dir> <chbegin> <chend> <threads> <frames> [exr_threads] [oiio_threads]
+//
+// DOES DECODING SEVERAL FILES AT ONCE SCALE? This is the one number an
+// off-thread EXR reader has to be designed from, and it cannot be argued: a
+// single read may already be spread across the machine by OpenEXR's own thread
+// pool, in which case K readers buy much less than K. The mode reads `frames`
+// distinct files of a sequence on `threads` threads -- one ImageInput per read,
+// one buffer per thread, which is what a read-ahead worker would do -- and
+// reports wall-clock throughput beside the mean cost of one read. Run it at
+// threads 1 first: the scaling is this run's frames/s over that one's, and the
+// per-read mean rising with the thread count is the contention, measured.
+//
+// chend <= chbegin means "every channel of the file".
+static int runParallel(int argc, char** argv) {
+    if (argc < 7) {
+        std::printf("usage: exrprobe --parallel <dir> <chbegin> <chend> <threads> <frames> [exr_threads]\n");
+        return 2;
+    }
+    const std::string dir = argv[2];
+    const int cb = std::atoi(argv[3]);
+    const int ceArg = std::atoi(argv[4]);
+    const int threads = std::max(1, std::atoi(argv[5]));
+    const int frames = std::max(1, std::atoi(argv[6]));
+    if (argc > 7) {
+        const int exrThreads = std::atoi(argv[7]);
+        OIIO::attribute("exr_threads", exrThreads);
+    }
+    // [oiio_threads]: OpenImageIO's OWN pool, which is what its OpenEXR reader
+    // decodes scanline chunks on. This is the one that decides whether a single
+    // read is already spread across the machine -- measured on the 27-channel
+    // DWAA file it is: 1 thread reads a frame in several hundred ms, the default
+    // in ~40.
+    if (argc > 8) {
+        OIIO::attribute("threads", std::atoi(argv[8]));
+    }
+
+    std::vector<std::string> files;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+        if (!e.is_regular_file()) continue;
+        const auto ext = e.path().extension().string();
+        if (ext == ".exr" || ext == ".EXR" || ext == ".png" || ext == ".PNG") {
+            files.push_back(e.path().string());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    if (files.empty()) {
+        std::printf("FAIL: no .exr/.png files in %s\n", dir.c_str());
+        return 3;
+    }
+    const int n = std::min<int>(frames, static_cast<int>(files.size()));
+
+    // One untimed read first: the page cache and OIIO's own one-time setup are
+    // not what is being measured, and the first read of a run pays both.
+    int width = 0, height = 0, ce = ceArg;
+    {
+        auto in = OIIO::ImageInput::open(files[0]);
+        if (!in) { std::printf("FAIL open: %s\n", OIIO::geterror().c_str()); return 3; }
+        width = in->spec().width;
+        height = in->spec().height;
+        if (ce <= cb) ce = in->spec().nchannels;
+        std::vector<float> px((size_t)width * height * (size_t)(ce - cb));
+        in->read_image(0, 0, cb, ce, OIIO::TypeDesc::FLOAT, px.data());
+        in->close();
+    }
+
+    std::atomic<int> next{0};
+    std::atomic<int> failed{0};
+    std::mutex sumLock;
+    double sumMs = 0.0, worstMs = 0.0;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::thread> pool;
+    for (int t = 0; t < threads; ++t) {
+        pool.emplace_back([&]() {
+            std::vector<float> px((size_t)width * height * (size_t)(ce - cb));
+            for (;;) {
+                const int i = next.fetch_add(1);
+                if (i >= n) return;
+                const auto r0 = std::chrono::steady_clock::now();
+                auto in = OIIO::ImageInput::open(files[(size_t)i]);
+                if (!in || !in->read_image(0, 0, cb, ce, OIIO::TypeDesc::FLOAT, px.data())) {
+                    failed.fetch_add(1);
+                    continue;
+                }
+                in->close();
+                const double ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - r0).count();
+                std::lock_guard<std::mutex> g(sumLock);
+                sumMs += ms;
+                worstMs = std::max(worstMs, ms);
+            }
+        });
+    }
+    for (auto& th : pool) th.join();
+    const double wallMs = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0).count();
+    int exrThreadsNow = -1;
+    OIIO::getattribute("exr_threads", exrThreadsNow);
+    int oiioThreadsNow = -1;
+    OIIO::getattribute("threads", oiioThreadsNow);
+    const double meanMs = sumMs / std::max(1, n - failed.load());
+    std::printf("parallel threads %d exr_threads %d oiio_threads %d frames %d ch [%d,%d) %dx%d | wall %.1f ms"
+                " | %.1f frames/s | per-read mean %.2f ms worst %.2f ms | failed %d\n",
+                threads, exrThreadsNow, oiioThreadsNow, n, cb, ce, width, height, wallMs,
+                1000.0 * n / wallMs, meanMs, worstMs, failed.load());
+    return failed.load() ? 4 : 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--parallel") return runParallel(argc, argv);
     if (argc < 2) {
         std::printf("usage: exrprobe <file.exr> [--stats]\n");
         return 2;

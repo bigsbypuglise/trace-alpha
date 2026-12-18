@@ -24,6 +24,11 @@
 param(
     [Parameter(Mandatory = $true)][string]$Clip,
     [int]$Steps = 7,
+    # Press `]` this many times (next EXR pass) BEFORE stepping. With the
+    # off-thread reader on, the frames either side of the playhead were read for
+    # the OLD pass while paused; a pass change has to drop them. `-Steps 1` is
+    # the sensitive setting -- the very next frame is the one that was held.
+    [int]$PassAdvance = 0,
     [string]$OutDir = "$env:TEMP\trace_seqstep",
     # The two configurations compared. Defaults are the prefetch A/B.
     [string[]]$EnvA = @(),
@@ -99,6 +104,12 @@ function Run-Config([string[]]$envSet, [string]$tag) {
     [SeqStep]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
     [SeqStep]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 500
+
+    # One bracket per SendWait and escaped: SendKeys reserves `[` and `]`.
+    for ($i = 1; $i -le $PassAdvance; $i++) {
+        [System.Windows.Forms.SendKeys]::SendWait("{]}")
+        Start-Sleep -Milliseconds 700
+    }
 
     $safe = $tag -replace '[^A-Za-z0-9_\-]', '_'
     for ($i = 1; $i -le $Steps; $i++) { [System.Windows.Forms.SendKeys]::SendWait("{RIGHT}"); Start-Sleep -Milliseconds 350 }

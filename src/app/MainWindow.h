@@ -17,6 +17,7 @@
 #include "core/StillImageLoader.h"
 #include "core/ColorTransform.h"
 #include "core/FrameCache.h"
+#include "core/SequenceReadAhead.h"
 #include "core/VideoDecoderFFmpeg.h"
 #include "core/FrameSource.h"
 #include "core/VideoFrameSource.h"
@@ -356,6 +357,10 @@ private:
     QString sequenceFramePath(long long frameIndex) const;
     void prefetchNeighbors();
     void prefetchFrameIntoCache(long long frameIndex);
+    // Tell the off-thread reader which frames are wanted next. The read-ahead
+    // form of prefetchNeighbors(): same call sites, no load on this thread.
+    void scheduleSequenceReadAhead();
+    bool sequenceReadAheadActive() const;
     void noteSequenceStride();
     void resetSequenceStride();
     void resetSequencePrefetchCounters();
@@ -1039,6 +1044,9 @@ private:
     trace::core::ViewState viewState_;
     trace::core::StillImageLoader stillLoader_;
     trace::core::FrameCache frameCache_{1};
+    // Image-sequence frames read on worker threads. Idle (no threads at all)
+    // until a sequence asks for a frame; see SequenceReadAhead.h.
+    trace::core::SequenceReadAhead seqReadAhead_;
 
     // STRIDE-AWARE PREFETCH STATE. THE POLICY IS THE SHIPPING DEFAULT as of
     // 2026-08-25, and TRACE_SEQ_PREFETCH_STRIDE=0 is the rollback to the fixed
@@ -1099,6 +1107,10 @@ private:
     // the cost of the policy the HUD exists to judge. The presented frame's
     // own load needs no counter: a cache MISS is exactly that load.
     long long seqPrefetchLoads_ = 0;
+    // Presented frames that came from the off-thread reader rather than from a
+    // load on this thread. A subset of seqCacheHits_: a frame that was already
+    // in memory when the tick asked for it is a hit whoever read it.
+    long long seqReadAheadHits_ = 0;
     // The last jump the gate saw between presented frames, signed. A file
     // holding its budget reads +1; the DWAA sequence over budget reads +3 or
     // +4, which is the single number that says WHY a fixed +-1 window was

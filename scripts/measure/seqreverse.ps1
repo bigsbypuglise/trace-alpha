@@ -52,7 +52,20 @@ function StrideOn([string[]]$e) {
     }
     return ($null -eq $v -or $v -ne '0')   # absent or non-zero => stride ON
 }
-if ((StrideOn $EnvA) -eq (StrideOn $EnvB)) {
+# The off-thread reader (2026-12) is a SECOND knob two legs can legitimately
+# differ by, resolved the same way and for the same reason: absent means ON.
+# Two legs are one configuration only when BOTH knobs resolve alike.
+function ReadAheadOn([string[]]$e) {
+    $v = $null
+    foreach ($kv in $e) {
+        if ($kv -match '^\s*TRACE_SEQ_READAHEAD\s*=\s*(.*)$') { $v = $Matches[1].Trim() }
+        # Profiling switches the reader off: the profile's stage clocks are not
+        # shared across threads.
+        if ($kv -match '^\s*TRACE_SEQ_PROFILE\s*=\s*1\s*$') { $v = '0' }
+    }
+    return ($null -eq $v -or $v -ne '0')
+}
+if ((StrideOn $EnvA) -eq (StrideOn $EnvB) -and (ReadAheadOn $EnvA) -eq (ReadAheadOn $EnvB)) {
     $state = if (StrideOn $EnvA) { 'stride ON' } else { 'fixed +-1' }
     throw ("seqreverse: EnvA and EnvB both resolve to $state, so this run would compare a " +
            "configuration against ITSELF and report the two columns as identical. An ABSENT " +

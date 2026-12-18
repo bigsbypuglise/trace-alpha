@@ -460,6 +460,20 @@ int MainWindow::runPerfSelfTest(const QString& mediaPath, const QString& outPath
             st["seq_prefetch_loads"] = static_cast<qint64>(seqPrefetchLoads_);
             st["seq_prefetch_issued"] = static_cast<qint64>(seqPrefetchIssued_);
             st["seq_prefetch_declined"] = static_cast<qint64>(seqPrefetchDeclined_);
+            const trace::core::SequenceReadAhead::Stats ra = seqReadAhead_.stats();
+            st["seq_readahead"] = sequenceReadAheadActive();
+            st["seq_readahead_hits"] = static_cast<qint64>(seqReadAheadHits_);
+            st["seq_readahead_workers"] = ra.workers;
+            st["seq_readahead_waits"] = static_cast<qint64>(ra.waited);
+            st["seq_readahead_wait_avg_ms"] =
+                round3(ra.waited > 0 ? ra.waitMsTotal / static_cast<double>(ra.waited) : 0.0);
+            st["seq_readahead_wait_max_ms"] = round3(ra.waitMsMax);
+            st["seq_readahead_read_avg_ms"] = round3(ra.loadMsAvg);
+            st["seq_readahead_read_max_ms"] = round3(ra.loadMsMax);
+            st["seq_readahead_dropped"] =
+                static_cast<qint64>(ra.droppedStale + ra.droppedUnwanted + ra.evicted);
+            st["seq_readahead_frame_mb"] =
+                round3(static_cast<double>(ra.frameBytes) / (1024.0 * 1024.0));
         }
         st["upload_avg_ms"] = round3(vp.avgUploadMs);
         st["paint_total_avg_ms"] = round3(vp.avgPaintTotalMs);
