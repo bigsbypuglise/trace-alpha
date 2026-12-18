@@ -25,6 +25,13 @@ struct VideoMetadata {
     // FFmpeg type may appear in it.
     int fpsNum = 24;
     int fpsDen = 1;
+    // The rate above is the stream's AVERAGE rate rather than its base rate,
+    // because the base rate disagreed with the container's own frame count by
+    // more than a factor of two. See the open() comment; false for every
+    // ordinary file. `fpsContainerBase` keeps what the container said, so the
+    // substitution is reported rather than silent.
+    bool fpsFromAverage = false;
+    double fpsContainerBase = 0.0;
     long long frameCount = -1;
     double durationSeconds = 0.0;
     QString codecName;

@@ -265,6 +265,41 @@ bool walkSkipNonRefEnabled() {
 }
 
 // THE NOMINAL RATE FOR A STREAM WHOSE BASE RATE IS NOT ITS FRAME RATE (default
+// ON; TRACE_FPS_AVG_FALLBACK=0 keeps the container's base rate, which is the
+// control and the rollback).
+//
+// Trace indexes frames as round(pts x rate). The rate comes from
+// av_guess_frame_rate(), which prefers r_frame_rate -- "the lowest rate at
+// which every timestamp can be represented", i.e. timescale / gcd(durations).
+// On a constant-rate file that IS the frame rate. On a file whose frame
+// durations vary with a small common divisor it is a much larger number that
+// no frame is actually spaced at: the corpus fixture reads r_frame_rate 120/1
+// on ~25 frames a second. Everything downstream then disagrees with itself --
+// the index range runs to 2396 while the frame count says 500, the tick fires
+// every 8.3ms, less than half the frames are presented, and landings time out
+// looking for indices that no frame has (finding F3).
+//
+// FFmpeg's own guess already falls back to the average rate when r_frame_rate
+// is above 210 and the average is below 70. The band it leaves is a base rate
+// of 70..210 on a much slower stream, and this closes it with the same test
+// stated relatively: base rate more than TWICE the average. A genuine
+// high-frame-rate file has an average equal to its base rate and is untouched;
+// so is ordinary variable-rate phone footage, whose two rates agree within a
+// few percent.
+//
+// WHAT THIS DOES NOT DO: it does not make frame identity exact on such a file.
+// The index is still round(pts x rate), and a stream whose timestamps wander
+// more than half a frame from a uniform grid still has frames that share an
+// index or skip one. That needs the container's own frame table (F2) and is
+// recorded as open. This makes the file PLAY at its real rate and reach its
+// whole length, which it did not.
+bool fpsAverageFallbackEnabled() {
+    static const bool on = qgetenv("TRACE_FPS_AVG_FALLBACK") != "0";
+    return on;
+}
+
+// DRAIN THE CODEC AFTER THE KEYFRAME WHEN THE KEYFRAME IS THE DELIVERY. Applies
+// to FORWARD keyframe hops only, which are themselves off unless
 void seekLogLine(const QString& line) {
     static QFile* f = [] {
         auto* file = new QFile(QDir::tempPath() + "/trace_seeklog.txt");
@@ -1463,6 +1498,59 @@ bool VideoDecoderFFmpeg::open(const QString& path, QString& error) {
 
     AVRational fr = av_guess_frame_rate(impl_->fmt, stream, nullptr);
     if (fr.num <= 0 || fr.den <= 0) fr = AVRational{24, 1};
+    metadata_.fpsFromAverage = false;
+    metadata_.fpsContainerBase = av_q2d(fr);
+    {
+        const AVRational avg = stream->avg_frame_rate;
+        // "BASE IS TWICE THE AVERAGE" IS NECESSARY AND NOT SUFFICIENT. A
+        // constant 24fps file whose last sample is held for ten seconds has an
+        // average of 4 and a base of 24, and its base IS its cadence: using the
+        // average there would put six frames on every index. What separates the
+        // two cases is the TYPICAL spacing between samples, read from the
+        // container's own index -- the median, so a held frame or a gap cannot
+        // move it. The fallback is taken only when the usual spacing is itself
+        // far from one base period; with no index to ask there is no evidence,
+        // and no evidence means no change. Found by review.
+        bool typicalSpacingDisagrees = false;
+        if (fpsAverageFallbackEnabled() && avg.num > 0 && avg.den > 0
+            && av_q2d(fr) > 2.0 * av_q2d(avg)) {
+            const int entries = std::min(avformat_index_get_entries_count(stream), 20000);
+            std::vector<int64_t> ts;
+            ts.reserve(static_cast<size_t>(std::max(entries, 0)));
+            for (int i = 0; i < entries; ++i) {
+                const AVIndexEntry* e = avformat_index_get_entry(stream, i);
+                if (e && e->timestamp != AV_NOPTS_VALUE) ts.push_back(e->timestamp);
+            }
+            if (ts.size() >= 8) {
+                std::sort(ts.begin(), ts.end());
+                std::vector<int64_t> deltas;
+                deltas.reserve(ts.size());
+                for (size_t i = 1; i < ts.size(); ++i) {
+                    if (ts[i] > ts[i - 1]) deltas.push_back(ts[i] - ts[i - 1]);
+                }
+                if (deltas.size() >= 7) {
+                    std::nth_element(deltas.begin(), deltas.begin() + deltas.size() / 2,
+                                     deltas.end());
+                    const double medianS = static_cast<double>(deltas[deltas.size() / 2])
+                                         * av_q2d(stream->time_base);
+                    if (medianS > 0.0) {
+                        typicalSpacingDisagrees = av_q2d(fr) > 1.5 * (1.0 / medianS);
+                    }
+                }
+            }
+        }
+        if (typicalSpacingDisagrees) {
+            // Reduced so the pair stays inside the int range every consumer of
+            // fpsNum/fpsDen assumes; avg_frame_rate is already a reduced ratio
+            // of small terms on every container that reports one.
+            int num = 0, den = 0;
+            av_reduce(&num, &den, avg.num, avg.den, 1'000'000);
+            if (num > 0 && den > 0) {
+                fr = AVRational{num, den};
+                metadata_.fpsFromAverage = true;
+            }
+        }
+    }
     impl_->fpsQ = fr;
     // Both, and the rational first: the double is derived from it, not the
     // other way round. av_q2d(24000/1001) is 23.976023976023978, which is the

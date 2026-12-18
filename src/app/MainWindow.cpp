@@ -10809,7 +10809,16 @@ void MainWindow::refreshHud(const QString& action) {
                 .arg(QFileInfo(QString::fromStdString(currentMedia_->path)).fileName())
                 .arg(vm.width)
                 .arg(vm.height)
-                .arg(QString::number(vm.fps, 'f', 3))
+                // Said out loud when the rate in force is the stream's AVERAGE
+                // rather than the base rate the container states: every index on
+                // screen is derived from it, and a rate Trace chose is not a
+                // rate the file declared.
+                .arg(vm.fpsFromAverage
+                         ? QString::number(vm.fps, 'f', 3)
+                               + QStringLiteral(" (avg; base ")
+                               + QString::number(vm.fpsContainerBase, 'f', 3)
+                               + QStringLiteral(")")
+                         : QString::number(vm.fps, 'f', 3))
                 .arg(vm.codecName)
                 .arg(perf.srcPixelFormat)
                 .arg(perf.srcBitDepth)

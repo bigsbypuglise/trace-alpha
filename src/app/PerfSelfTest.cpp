@@ -533,6 +533,11 @@ int MainWindow::runPerfSelfTest(const QString& mediaPath, const QString& outPath
                   : QStringLiteral("other");
         m["frames"] = static_cast<qint64>(playback_.state().maxFrame + 1);
         m["fps"] = round3(nominalFps());
+        if (currentMedia_.has_value() && currentMedia_->kind == MediaKind::VideoFile) {
+            const auto& vm = videoDecoder_.metadata();
+            m["fps_from_average"] = vm.fpsFromAverage;
+            m["fps_container_base"] = round3(vm.fpsContainerBase);
+        }
         if (isVideo()) {
             captureDecoderTelemetry();
             const auto& vm = videoDecoder_.metadata();
