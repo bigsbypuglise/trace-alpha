@@ -2143,7 +2143,20 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
     // Whether to try at all: never on intra-only media (nothing is walked and
     // every frame is its own reference) and never under hardware decode, whose
     // frame path this session did not measure with a discard in force.
+    //
+    // AND NEVER DURING A DRAG (RequestMode::Scrub). The pixels would be just as
+    // exact there, but the panel run of 2026-12-18 measured what it does to the
+    // gesture: a walk that finishes sooner changes which of a reversal's
+    // requests complete and which are superseded, and on two B-frame files the
+    // drag then pays one or two MORE seeks and reaches the pointer later at the
+    // end -- the single-keyframe 4K HEVC clip read 9 seeks and ~310ms on six
+    // runs of six, against 7 seeks and ~12ms on the baseline, and 4K H.264 with
+    // B-frames read 14 seeks and ~190ms on four of six against 13 and ~60ms.
+    // With the switch off the same build fell back to the baseline's figures on
+    // most runs. A click, a release, a step and a play-start land through Step
+    // and keep the skip, which is where its ~6% was measured.
     const bool skipNonRef = walkSkipNonRefEnabled() && !metadata_.intraOnly
+                         && mode != RequestMode::Scrub
                          && impl_->hwPixFmt == AV_PIX_FMT_NONE;
     perfStats_.walkSkipNonRefEnabled = walkSkipNonRefEnabled();
     // The early drain is tried ONCE per request. If the frame it produced turns
