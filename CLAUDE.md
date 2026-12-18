@@ -2120,10 +2120,31 @@ off, and there is a machine-readable baseline now.
   the first pass over the 3.3 GB DWAA sequence, 72% against 100% warm.** **The
   35-minute soak:
   214 opens, 1,284 seeks, 2,568 steps, 214 drags, 172 J-then-L, ZERO faults.**
-  **THE TIMING MATRIX HAS NOT BEEN
-  RE-RUN AT THE PANEL ON THE FINAL BUILD** — the review fixes are not expected
-  to move a pacing figure, and that is a reason to measure rather than a
-  measurement. The commands are in the report's section 9; merging waits on it.
+  ~~THE TIMING MATRIX HAS NOT BEEN RE-RUN AT THE PANEL ON THE FINAL BUILD~~
+  **— DONE 2026-12-18, the next bullet.**
+- **THE PANEL MERGE GATE RAN ON 2026-12-18 (report section 7.4): 49 files x 3
+  reps on each build at 5120x1440 @ 239.999Hz, 275 improved, 22 flagged, 0 hard
+  failures — AND TWO OF THE FLAGS WERE REAL.** Thirteen were stated costs or the
+  wrong-rate fixture. Seven were a two-hour session's DRIFT, shown by re-running
+  the two builds ALTERNATING on the flagged files, where they overlap on every
+  one — **the builds had been timed one after the other, and a sequential A/B
+  cannot tell drift from a difference; interleave before believing a flag.**
+  The two real ones are rapid direction changes on B-frame files, and both
+  trace to the non-reference skip making a walk finish sooner, which changes
+  which of a reversal's requests complete. **(a) FIXED: the skip is
+  `RequestMode::Step` only now, never a drag** — 4K H.264 with B-frames read 14
+  seeks / ~190ms behind at the end on 4 of 6 against 13 / ~60ms on 14 baseline
+  runs of 14, and reads the baseline's figures after. **(b) NOT FIXED: the
+  single-keyframe 4K HEVC clip's rapid back-and-forth leg ends on a miss on
+  every run (9 seeks, ~310ms) against 7 seeks / ~12ms on the baseline**, because
+  click-to-frame on that clip is 25% faster (456 -> 338ms) and that moves where
+  a scripted gesture's requests fall. Exact throughout, hitches no worse. **A
+  timed script cannot say whether a hand sees it; it is owed to the owner, with
+  `TRACE_WALK_SKIP_NONREF=0` as the comparison.** DWAA read 99.8-100.0% forward
+  on all three reps this time (yesterday 97.5-98.6 and one 85.4): still say
+  "97-100%, and it can dip". After the one-line change: `scrubbar.ps1` PASS 22
+  files / 88 legs / `delta 0`, quick matrix 132 improved / 11 flagged, all in
+  the accounted classes. The full matrix was NOT run a third time.
 - **NINE COMMITS, EACH BUILT AT ITS OWN STATE** (a scratch worktree, one build
   per cumulative state — the first split failed states 1-4 because a header
   hunk that both declared the pre-roll predicate and the keyframe index went

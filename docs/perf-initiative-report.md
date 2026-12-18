@@ -18,8 +18,13 @@ all 25 of them (16:29 to 20:27) read `Odyssey G95SC 5120x1440 239.999`.
 Everything after — the exactness matrix, the scrub bar, the transitions, the
 long-session run, and the build that carries the review fixes — was taken on the
 fallback desktop and is **frame identity, pass/fail, memory and stability only.
-No pacing figure in this report comes from it.** The consequence is stated in
-section 9: the final build has not had the timing matrix re-run at the panel.
+No pacing figure in this report comes from it.**
+
+**The panel came back on 2026-12-18 and the timing matrix was re-run on it:
+section 7.4.** Baseline and final builds, all 49 files, three reps each,
+5120x1440 @ 239.999 Hz checked before, between and after. That run is the
+merge gate this section used to say was owed. It found one real regression,
+which is fixed, and one that is not; both are in 7.4.
 
 **Hand-judged quantities are not in here.** Everything was driven by
 `--perf-selftest` and `--scrub-selftest`, which call the shipping code paths
@@ -570,6 +575,97 @@ The improvements reproduce the panel's: play-after-step first handler 181 → 3 
 on 4K HEVC and 37 → 0.8 ms on 1080p GOP 250; EXR and PNG handler, seek and step
 figures halved or better.
 
+### 7.4 The timing matrix at the panel, final build against baseline (2026-12-18)
+
+`perfmatrix.ps1 -Set full -Reps 3` on each build, the OS file cache warmed for
+every file first so neither build got the cold pass. 114.6 and 106.8 minutes.
+Both result files record `Odyssey G95SC 5120x1440 239.999`.
+
+`perfcompare.ps1` over 3,231 metric values on 49 files: **275 improved, 22
+flagged, 0 hard failures, 0 files missing.** The hard checks on their own: the
+baseline has 6 seeks that showed another frame, 6 that timed out and 9 scrub
+legs that failed, every one on the wrong-rate fixture; **the final build has
+none of any of them.**
+
+The headline figures, medians of three, `real` unless marked:
+
+| | baseline | final |
+|---|---|---|
+| Play after stepping back, first tick: 4K H.264 | 67.9 ms, 1 frame dropped | 3.0 ms, 0 |
+| the same on iPhone 4K HEVC | 112.0 ms, 16 dropped | 3.3 ms, 0 |
+| the same on 4K HEVC GOP 250 (synthetic) | 175.5 ms, 3 dropped | 3.2 ms, 0 |
+| Worst gap in the first second, files with sound | 83.3 - 83.7 ms | 45.7 - 46.1 ms |
+| 27-channel DWAA EXR, forward | 64.3 - 65.5% of real time, 30 skipped | 99.8 - 100.0%, 0 |
+| the same in reverse | 64.0 - 65.3% | 98.8 - 100.0% |
+| click to frame on that sequence | 140 ms | 54 ms |
+| Cryptomatte EXR | 79.1%, 18 skipped | 100.1%, 0 |
+| PIZ EXR / PNG handler p50 | 23.8 / 27.5 ms | 9.6 / 0.7 ms |
+| 4K 60 fps H.264 | 97.8%, 6 late ticks | 100.1%, 0 |
+| wrong-rate fixture (synthetic) | 46.2%, 250 dropped | 99.8%, 0 |
+| click to frame, single-keyframe 4K HEVC | 456 ms (p95 675) | 338 ms (p95 469) |
+| 8K ProRes 4444 XQ | 60.2% | 60.2% |
+
+Files with sound present 0.15 - 0.3 points less of real time over a six-second
+run (99.31 -> 99.15 on 1080p H.264). That is the A/V lock's glide at the start,
+measured as designed: the picture runs at 44 - 46 ms spacing for about 0.6 s
+instead of holding one frame for 83 ms.
+
+**The 22 flags, each accounted for.**
+
+- **13 are stated costs or the wrong-rate fixture.** Seven are the read-ahead's
+  memory and CPU on the image sequences (+165 to +170 MB peak working set on all
+  five; DWAA 7.2 -> 16.0 cores, Cryptomatte 4.0 -> 5.4). Six are the fixture,
+  where the baseline's "first frame in 9 ms" was a rate of 120 the file does
+  not have.
+- **7 are noise, and that was measured rather than argued.** The two builds
+  had been timed one after the other, so they were run again ALTERNATING, four
+  rounds each, on the flagged files. Interleaved, the two builds overlap on
+  every one: iPhone forward-sweep lag (baseline 10 - 23 frames, final 14 - 36;
+  184 - 185 against 182 - 191 on the second clip) and decode rate; the release
+  that costs either nothing or one GOP walk depending on whether the picture
+  had already caught up (0.6 or 150 ms on the GOP 250 file: 2 of 4 on the
+  baseline, 1 of 4 on the final); ProRes 4444 CPU and release; a median over
+  six seeks that sits on either a cache hit or a decode; and a Play call that
+  takes 12 - 30 ms on both builds depending on how long the audio device took
+  to prime. Across those eight runs no scrub leg ended off its frame.
+- **2 were real, and both are rapid direction changes on files with
+  B-frames.**
+
+**Real, and fixed: the non-reference skip was applied during a drag.** On 4K
+H.264 with three B-frames (synthetic) the reversal leg read 14 seeks and a
+picture ~190 ms behind the pointer at the end on four runs of six, against 13
+and ~60 ms on fourteen baseline runs of fourteen. With
+`TRACE_WALK_SKIP_NONREF=0` the same build read the baseline's figures on five
+of six. The pixels were never wrong; a walk that finishes sooner changes which
+of a reversal's requests complete and which are superseded. **The skip now
+applies to exact landings only** (a click, a release, a step, a play-start,
+all `RequestMode::Step`) and never to a drag. After the rebuild that file reads
+53 - 90 ms on six runs of six (13 seeks on five, 14 on one), seeks still skip
+(48 packets on that file, 266 on the single-keyframe clip) and the seek leg has
+no mismatch.
+
+**Real, and NOT fixed: the single-keyframe 4K HEVC clip, rapid back-and-forth.**
+Ten 16% throws at 150 ms each, on a file where any miss is a walk from frame 0.
+The baseline ends that gesture on a cache hit (7 seeks, 6 - 18 ms to the
+pointer, six of six; one run in three this morning read 8 seeks and 289 ms).
+The final build ends it on a miss on every run: **9 seeks and 302 - 329 ms**,
+fifteen of fifteen, before and after the change above. With the skip switched off
+it is three of six; with every switch off, one of six. Nothing else about the
+leg is worse - hitches read 0 - 1 against 1 - 2, the landing is exact - and the
+cause is the improvement in the row above it: each landing on this clip is 25%
+shorter, which moves where a scripted gesture's requests fall. **A timed script
+cannot say whether a hand sees this.** It is a hand test in section 9, and the
+switch to compare with is `TRACE_WALK_SKIP_NONREF=0`.
+
+**The build after that one-line change, re-checked the same afternoon at the
+panel.** It is not the binary the full matrix above timed, so: `scrubbar.ps1`
+over the whole pool, **PASS, 22 files, 88 legs, `delta 0` throughout**; and the
+quick matrix, two reps, against this morning's baseline, 973 values on 15
+files: **132 improved, 11 flagged, 0 hard failures**, the 11 being six on the
+wrong-rate fixture, three read-ahead costs and ProRes 4444's CPU and release,
+all classes already accounted for above. The full 49-file matrix was not run a
+third time.
+
 
 ## 8. What did not move, and what was not attempted
 
@@ -591,12 +687,8 @@ figures halved or better.
 
 ## 9. What is owed
 
-**To the panel (measurement, no judgement needed).** The final build — after the
-review fixes — has not had the timing matrix re-run at 5120x1440 @ 240 Hz,
-because the panel was off. The fixes are not expected to move a pacing figure
-(a timer stopped that was already stopped on every measured path, a counter, a
-guard on a fallback, a re-base that only fires below zero), but "not expected"
-is not a measurement:
+**To the panel: done on 2026-12-18, section 7.4.** The commands, for the next
+time a build needs the same gate:
 
 ```powershell
 .\scripts\measure\refresh.ps1                      # must read 5120x1440 @ 239.999
@@ -605,7 +697,9 @@ is not a measurement:
 .\scripts\measure\perfcompare.ps1 -Base C:\tw_perf\base_r3.json -New C:\tw_perf\final_r3.json
 ```
 
-About two hours each. Merging should wait for that comparison.
+About two hours each. **Run the builds alternately on anything it flags before
+believing the flag**: seven of nine uncertain flags in 7.4 were a two-hour
+session's drift, and two were real.
 
 **To the owner's hand (judgement, at the machine, not over Parsec).**
 
@@ -624,12 +718,19 @@ About two hours each. Merging should wait for that comparison.
    `TRACE_SCRUB_GOP_SAMPLE_FWD=1`. Default trails the hand; the switch keeps up
    by jumping keyframe to keyframe, but not on every drag. This is the one that
    needs an eye before anything more is built on it.
-5. **Close Media, then look at Task Manager** — memory should fall back to a
+5. **Scrub the single-keyframe 4K clip (`16_4kSeedance_9x16_Comfyui_MP4`) back
+   and forth, fast, with hard reversals**, default and then with
+   `TRACE_WALK_SKIP_NONREF=0`. Clicking to a frame on it is about a quarter
+   faster by default. The scripted version of this gesture ends with the
+   picture ~310 ms behind the pointer by default and ~12 ms with the switch
+   (7.4). Does the default feel worse at the end of a real one?
+6. **Close Media, then look at Task Manager** — memory should fall back to a
    couple of hundred MB rather than staying near a gigabyte.
 
 **Decisions.**
 
-- Whether to merge, after the panel comparison above.
+- Whether to merge. The panel comparison is done (7.4): one regression found
+  and fixed, one open and owed to the hand (item 5 above).
 - Which audio start (1) ships.
 - Whether forward keyframe hops are worth a second pass (4).
 - The release notes' two known-gap entries — "a 27-channel DWAA sequence plays at
