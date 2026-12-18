@@ -240,7 +240,8 @@ void ScrubDecodeWorker::run() {
             // consecutive.
             const bool ok = decoder_->decodeFrameAt(
                 result.requestedFrame, workerFrame_, error, request.mode,
-                request.keyframeLand && i == 0, request.keyframeFloor);
+                request.keyframeLand && i == 0, request.keyframeFloor,
+                request.forceDecode);
             result.decodeMs =
                 static_cast<double>(decodeTimer.nsecsElapsed()) / 1'000'000.0;
 

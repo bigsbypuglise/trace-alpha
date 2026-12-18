@@ -324,6 +324,14 @@ bool asyncLandingEnabled() {
     return on;
 }
 
+// TRACE_ASYNC_PLAYSTART=0: start every run synchronously, i.e. let the first
+// tick find the decoder wherever it was left. The control for every play-start
+// figure, and the rollback.
+bool asyncPlayStartEnabled() {
+    static const bool on = [] { return qgetenv("TRACE_ASYNC_PLAYSTART") != "0"; }();
+    return on;
+}
+
 
 
 
@@ -6757,6 +6765,26 @@ double MainWindow::reclaimDecoder() {
     // whose landing was superseded does not restore playback, because something
     // newer than that release now owns the state.
     if (landingPending_) {
+        // A PRE-ROLL THAT IS SUPERSEDED MUST NOT STRAND THE RUN. Every other
+        // landing kind is the end of a gesture; this one is the START of one,
+        // and the controller already says PlayingForward. Whatever took the
+        // decoder back either ended the run itself -- a step, a jump, Stop --
+        // in which case the intent is gone and the retry below does nothing,
+        // or merely needed the decoder for a moment (a colour transform
+        // toggling re-delivers the frame), in which case nothing else will
+        // ever start the timer and the window would sit there claiming to
+        // play. Deferred to the event loop: the caller is mid-request.
+        //
+        // The run is marked STRANDED rather than simply retried once, because
+        // the thing that took the decoder back may itself be a landing (the
+        // colour re-delivery is): a single retry on the next loop turn would
+        // find that landing pending, decline, and never be asked again.
+        // resumeStrandedPlayStart() is called here and again whenever a later
+        // landing completes, and does nothing unless every condition holds.
+        if (landingKind_ == LandingKind::PlayStart) {
+            playStartStranded_ = true;
+            QTimer::singleShot(0, this, [this]() { resumeStrandedPlayStart(); });
+        }
         landingPending_ = false;
         landingKind_ = LandingKind::None;
         ++landingsSuperseded_;
@@ -6809,7 +6837,8 @@ double MainWindow::reclaimDecoder() {
 // taken at the identical moment -- loadCurrentFrame()'s own reclaimDecoder()
 // was the first thing it did. Nothing about the ordering is new; only the
 // thread that decodes afterwards is.
-bool MainWindow::requestExactFrameAsync(long long frame, int direction, LandingKind kind) {
+bool MainWindow::requestExactFrameAsync(long long frame, int direction, LandingKind kind,
+                                        bool forceDecode) {
     if (!asyncLandingEnabled()) return false;
     // Shares the worker, so the drag's own control switch turns this off too.
     // Two knobs that can disagree about whether the worker is in use would be a
@@ -6873,6 +6902,7 @@ bool MainWindow::requestExactFrameAsync(long long frame, int direction, LandingK
     request.mode = trace::core::VideoDecoderFFmpeg::RequestMode::Step;
     request.batch = 1;
     request.batchBudgetMs = 0.0;
+    request.forceDecode = forceDecode;
 
     landingPending_ = true;
     landingFrame_ = frame;
@@ -7851,11 +7881,15 @@ void MainWindow::togglePlayPause() {
         return;
     }
 
-    if (playTimer_.isActive()) {
+    if (playTimer_.isActive() || playStartPending()) {
+        // A run that is still pre-rolling is a run: Space during it is a
+        // pause, not a second start. The intent is cleared FIRST so the
+        // superseded pre-roll's retry (see reclaimDecoder) finds nothing to do.
+        userPlayIntent_ = false;
+        if (playStartPending()) reclaimDecoder();
         playTimer_.stop();
         stopAudio();
         playback_.pause();
-        userPlayIntent_ = false;
         playbackClock_.invalidate();
         playbackAccumulatorMs_ = 0.0;
     } else {
@@ -7896,6 +7930,10 @@ void MainWindow::togglePlayPause() {
 void MainWindow::startPlaybackRun() {
     const int direction = playback_.state().mode == PlaybackMode::PlayingReverse ? -1 : 1;
     prepareVideoRequest(trace::core::VideoDecoderFFmpeg::RequestMode::Playback, direction, false);
+    // The decoder is not on the playhead: land it there on the worker and start
+    // the clock when it arrives, rather than starting the clock now and paying
+    // the seek inside the first tick. finishPlayStartPreroll() re-enters here.
+    if (beginPlayStartPreroll(direction)) return;
     startAudioForPlayback();
     beginPlaybackTimeline();
     // Checkpoint 2 stage one, and it goes LAST because prepareVideoRequest calls
@@ -7911,6 +7949,89 @@ void MainWindow::startPlaybackRun() {
     if (direction > 0 && std::abs(st.speed - 1.0) < 1e-4) {
         startPlaybackPrefetch();
     }
+}
+
+bool MainWindow::beginPlayStartPreroll(int direction) {
+    if (!asyncPlayStartEnabled()) return false;
+    // This start already pre-rolled; whatever state that left is the state the
+    // synchronous start runs from.
+    if (playStartPrerolled_) return false;
+    if (direction <= 0) return false;
+    if (!currentMedia_.has_value() || currentMedia_->kind != MediaKind::VideoFile) return false;
+    const auto st = playback_.state();
+    // Ordinary 1x forward only. Reverse and every off-speed rung are shuttle
+    // runs, which already decode on the worker and never touch this path.
+    if (st.mode != PlaybackMode::PlayingForward || std::abs(st.speed - 1.0) > 1e-4) return false;
+    // Asked of the decoder, which prepareVideoRequest() has just taken back.
+    if (!videoDecoder_.playbackStartNeedsPreroll(st.currentFrame)) return false;
+    // forceDecode: the frame is on screen already and very likely in the cache.
+    // A cache hit would deliver it instantly and leave the decoder exactly
+    // where it is, which is the one thing this request exists to change.
+    // NO TICK MAY RUN WHILE THE PRE-ROLL IS OUT. Play from a pause arrives here
+    // with the timer stopped, but L out of a reverse run does not: the shuttle
+    // run has been ended and its timer is still ticking. Left running, the next
+    // tick takes the decoder back (superseding this landing), decodes on the UI
+    // thread on the REVERSE run's timeline, and both finishPlayStartPreroll()
+    // and the stranded-run retry then decline because a timer is active -- so
+    // the run plays with no sound and an epoch that says it is seconds behind.
+    // Found by review, not by measurement: no leg of the matrix presses L out
+    // of a reverse run. beginPlaybackTimeline() restarts the timer either way,
+    // including when the request below is declined and the start is synchronous.
+    playTimer_.stop();
+    stopAudio();
+    if (!requestExactFrameAsync(st.currentFrame, 1, LandingKind::PlayStart,
+                                /*forceDecode=*/true)) {
+        return false;
+    }
+    ++playStartPrerolls_;
+    return true;
+}
+
+// Start the run a superseded pre-roll left waiting, if it is still wanted.
+// Every clause is a way the run can have been ended or taken over since: the
+// user stopped it (intent gone), started something else (mode), is dragging,
+// or another request still holds the decoder. With all of them clear, the
+// controller says "playing" and nothing is driving it, which is the one state
+// this exists to leave.
+void MainWindow::resumeStrandedPlayStart() {
+    if (!playStartStranded_) return;
+    if (!userPlayIntent_ || playback_.state().mode != PlaybackMode::PlayingForward) {
+        playStartStranded_ = false;
+        return;
+    }
+    if (playTimer_.isActive()) {
+        playStartStranded_ = false;
+        return;
+    }
+    if (storageBusy_) {
+        // A storage read is pumping events and nothing calls back here when it
+        // finishes -- only a completed landing does. Ask again shortly rather
+        // than leave the controller saying "playing" with nothing driving it.
+        QTimer::singleShot(50, this, [this]() { resumeStrandedPlayStart(); });
+        return;
+    }
+    if (landingPending_ || scrubbing_
+        || (timelineSlider_ && timelineSlider_->isSliderDown())) {
+        // Not yet. A landing calls back here when it completes; a drag's own
+        // release restores playback from the same intent this reads.
+        return;
+    }
+    playStartStranded_ = false;
+    startPlaybackRun();
+}
+
+void MainWindow::finishPlayStartPreroll() {
+    playStartPrerollMs_ = landingLatencyMs_;
+    playStartPrerollMaxMs_ = std::max(playStartPrerollMaxMs_, playStartPrerollMs_);
+    // Something stopped the run while it was pre-rolling -- K, which pauses
+    // without taking the decoder back, is the one that reaches here. The frame
+    // has been re-landed and that is all there is to do.
+    if (!userPlayIntent_) return;
+    if (playback_.state().mode != PlaybackMode::PlayingForward) return;
+    if (playTimer_.isActive()) return;
+    playStartPrerolled_ = true;
+    startPlaybackRun();
+    playStartPrerolled_ = false;
 }
 
 // Everything a shuttle press does, in the one order that works.
@@ -8005,26 +8126,34 @@ void MainWindow::startShuttle(int direction, trace::core::ShuttleEntry entry) {
     //    clearForwardQueue() only zeroes perfStats_.forwardQueueDepth, a counter
     //    for the synchronous forward-fill queue that was removed in July 2026
     //    and is never written any other value.
-    prepareVideoRequest(trace::core::VideoDecoderFFmpeg::RequestMode::Playback, direction, true);
+    //
+    //    ORDINARY 1x FORWARD GOES THROUGH startPlaybackRun(), the one function
+    //    Play and resume-after-scrub already share. It is the same three calls
+    //    in the same order -- request, audio, timeline -- and going through it
+    //    is what gives L and the Fast-forward button's 1x rung the play-start
+    //    pre-roll, instead of a third copy of the sequence that does not have it.
+    if (ordinaryForwardPlay) {
+        startPlaybackRun();
+    } else {
+        prepareVideoRequest(trace::core::VideoDecoderFFmpeg::RequestMode::Playback, direction, true);
 
-    // 5. Audio. ONE call covers all four cases, because startAudioForPlayback()
-    //    asks audioShouldDrive() first and that already means "forward, at 1x,
-    //    on a video file with a track" -- so it stops the device for reverse and
-    //    for every rung above 1x rather than starting it. J's separate
-    //    stopAudio() was the same thing said twice.
-    startAudioForPlayback();
+        // 5. Audio. startAudioForPlayback() asks audioShouldDrive() first, and
+        //    that already means "forward, at 1x, on a video file with a track"
+        //    -- so on this branch it stops the device rather than starting it.
+        startAudioForPlayback();
 
-    // 6. The timeline, NOT a bare playTimer_.start(). See section 29.2 above;
-    //    this is the step whose omission is invisible until playback has been
-    //    running for several seconds.
-    beginPlaybackTimeline();
+        // 6. The timeline, NOT a bare playTimer_.start(). See section 29.2
+        //    above; this is the step whose omission is invisible until playback
+        //    has been running for several seconds.
+        beginPlaybackTimeline();
 
-    // 7. Above 1x, and in reverse at any speed, the run is a shuttle: the speed
-    //    is a sampling stride and presentation stays at one frame per source
-    //    period. Carrying the speed in the tick rate instead caps achieved speed
-    //    at per-frame decode cost, which is how ProRes 4444 asked for 2x and
-    //    delivered 1.00x while 4x delivered 1.33x.
-    if (!ordinaryForwardPlay) startShuttleRun(direction, stride);
+        // 7. Above 1x, and in reverse at any speed, the run is a shuttle: the
+        //    speed is a sampling stride and presentation stays at one frame per
+        //    source period. Carrying the speed in the tick rate instead caps
+        //    achieved speed at per-frame decode cost, which is how ProRes 4444
+        //    asked for 2x and delivered 1.00x while 4x delivered 1.33x.
+        startShuttleRun(direction, stride);
+    }
 
     // 8. The spec's temporary rate indicator, for every surface at once because
     //    this is the one place a shuttle rate is ever chosen. Shown only for a
@@ -9765,11 +9894,17 @@ void MainWindow::onScrubResult() {
         if (landedKind == LandingKind::ScrubRelease) {
             resumePlaybackAfterScrub();
             refreshHud("Scrub Release");
+        } else if (landedKind == LandingKind::PlayStart) {
+            finishPlayStartPreroll();
+            refreshHud("Play");
         } else if (landedKind == LandingKind::Step) {
             if (currentMedia_.has_value()
                 && currentMedia_->kind == MediaKind::ImageSequence) {
                 prefetchNeighbors();
             }
+            // A landing that interrupted a play-start pre-roll without ending
+            // the run has just finished; the run it displaced can start now.
+            resumeStrandedPlayStart();
             refreshHud(landingHudLabel_);
         } else {
             refreshHud("Scrub");
@@ -11115,8 +11250,14 @@ void MainWindow::refreshHud(const QString& action) {
             // to on-screen. NONE of them is UI-thread occupancy -- that is
             // `gap max`, immediately to the left, and it is the field this
             // change is judged on.
+            // `preroll`: play-starts that landed the decoder on the worker
+            // before starting the clock, with the last and longest wait. `off`
+            // rather than 0 under TRACE_ASYNC_PLAYSTART=0, for the reason
+            // `overshoot` prints it: nothing needed a pre-roll and nothing was
+            // allowed one must not read alike.
             const QString l7c = QString("ui | gap %1/%2ms (avg/max) | over %3ms: %4 of %5 | release %6ms"
-                                        " | landing %7 async %8 sync %9 sup %10 (%11ms max %12ms)")
+                                        " | landing %7 async %8 sync %9 sup %10 (%11ms max %12ms)"
+                                        " | preroll %13")
                 .arg(QString::number(uiGapAvg, 'f', 2))
                 .arg(QString::number(uiServiceGapMaxMs_, 'f', 1))
                 .arg(QString::number(kUiServiceGapMs, 'f', 0))
@@ -11129,7 +11270,13 @@ void MainWindow::refreshHud(const QString& action) {
                 .arg(landingsSync_)
                 .arg(landingsSuperseded_)
                 .arg(QString::number(landingLatencyMs_, 'f', 1))
-                .arg(QString::number(landingLatencyMaxMs_, 'f', 1));
+                .arg(QString::number(landingLatencyMaxMs_, 'f', 1))
+                .arg(!asyncPlayStartEnabled()
+                         ? QStringLiteral("off")
+                         : QStringLiteral("%1 (%2ms max %3ms)")
+                               .arg(playStartPrerolls_)
+                               .arg(QString::number(playStartPrerollMs_, 'f', 1))
+                               .arg(QString::number(playStartPrerollMaxMs_, 'f', 1)));
 
             // The worker. `cancel` is the number that decides whether
             // cooperative cancellation is worth having: a 100ms walk that is

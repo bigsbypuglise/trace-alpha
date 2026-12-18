@@ -428,8 +428,33 @@ public:
     // itself as the ground truth instead of a learned grid. The delivered
     // frame carries its own true index -- nothing is mislabelled -- and exact
     // requests (Step, Playback, unflagged Scrub) are untouched.
+    //
+    // `forceDecode`: answer from the DECODER, never from the frame cache. A
+    // cache hit puts the right picture on screen and leaves the decoder
+    // wherever it was, which is exactly what a paused landing wants and
+    // exactly what the start of a playback run cannot use -- see
+    // playbackStartNeedsPreroll().
     bool decodeFrameAt(long long frameIndex, VideoFrame& outFrame, QString& error, RequestMode mode = RequestMode::Playback,
-                       bool keyframeLand = false, long long keyframeFloor = -1);
+                       bool keyframeLand = false, long long keyframeFloor = -1,
+                       bool forceDecode = false);
+
+    // WOULD THE FIRST TICK OF A PLAYBACK RUN STARTING AT `frame` HAVE TO SEEK,
+    // OR WALK MORE THAN A COUPLE OF FRAMES, TO PRODUCE `frame + 1`?
+    //
+    // Ordinary playback decodes on the calling thread, one frame per tick, and
+    // that is cheap because the decoder is already sitting on the previous
+    // frame. It is NOT sitting there after a cache-served step or landing: the
+    // cache moves the playhead and not the decoder, so the first tick pays a
+    // seek and a GOP walk inside the tick handler while the audio it has just
+    // started runs on without it. Measured before this existed, pressing Play
+    // after stepping back three frames: first handler 390ms on a single-GOP 4K
+    // HEVC clip with 8 frames dropped, 113ms and 28 dropped on iPhone HEVC,
+    // 64ms and 2 dropped on 4K H.264 with a 30-frame GOP.
+    //
+    // Intra-only media answers false: a seek there lands on the target for the
+    // price of one decode, which is what the tick pays for every frame anyway.
+    bool playbackStartNeedsPreroll(long long frame) const;
+
     void setPlaybackDirection(int direction);
     void clearForwardQueue();
     void setHandoffTiming(double handoffMs);

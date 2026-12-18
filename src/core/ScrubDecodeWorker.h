@@ -79,6 +79,10 @@ struct ScrubRequest {
     // landing and the batch path are untouched by these fields existing.
     bool keyframeLand = false;
     long long keyframeFloor = -1;
+    // Decode for real even if the frame cache holds this frame. Set by the
+    // play-start pre-roll, whose whole purpose is to leave the DECODER on the
+    // playhead; a cache hit would deliver the picture and move nothing.
+    bool forceDecode = false;
     // Wall-clock ceiling on one batch, checked after each frame. This is what
     // makes the batch safe on heavy media without a codec- or size-conditional
     // branch: at 23ms a frame, ProRes 4444 exceeds any sane budget on its first

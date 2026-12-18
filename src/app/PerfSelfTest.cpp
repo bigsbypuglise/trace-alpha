@@ -609,6 +609,12 @@ int MainWindow::runPerfSelfTest(const QString& mediaPath, const QString& outPath
                                 QJsonObject& o) {
         const long long startFrame = playback_.state().currentFrame;
         const ProcSample p0 = sampleProcess();
+        // Negative until THIS run establishes its timeline. A start that
+        // pre-rolls returns before the timeline exists, and the count the
+        // previous leg's run left behind would otherwise satisfy "this run has
+        // presented a frame" before it had.
+        playbackFramesPresented_ = std::numeric_limits<long long>::min() / 2;
+        const long long prerollsBefore = playStartPrerolls_;
         QElapsedTimer t;
         t.start();
         start();
@@ -662,6 +668,9 @@ int MainWindow::runPerfSelfTest(const QString& mediaPath, const QString& outPath
             }
         }
         o["first_present_ms"] = round3(firstMs);
+        o["preroll"] = playStartPrerolls_ > prerollsBefore;
+        o["preroll_ms"] = playStartPrerolls_ > prerollsBefore ? round3(playStartPrerollMs_) : 0.0;
+        if (playbackFramesPresented_ < 0) playbackFramesPresented_ = 0;
         waitUntil([&]() { return !playTimer_.isActive(); },
                   std::max(0.0, windowMs - msSince(t)));
         const double wall = msSince(t);

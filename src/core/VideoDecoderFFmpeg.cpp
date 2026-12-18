@@ -1752,8 +1752,28 @@ bool VideoDecoderFFmpeg::open(const QString& path, QString& error) {
 #endif
 }
 
+bool VideoDecoderFFmpeg::playbackStartNeedsPreroll(long long frame) const {
+#ifdef TRACE_WITH_FFMPEG
+    if (!isOpen() || frame < 0) return false;
+    if (metadata_.intraOnly) return false;
+    // The walk the first tick would take is (frame + 1) - lastDecodedFrame
+    // frames, provided the decoder is at or behind the playhead and nothing
+    // forces a seek. Two is the audio catch-up's own everyday allowance.
+    constexpr long long kFreeWalk = 2;
+    const long long last = impl_->lastDecodedFrame;
+    const bool cheap = last >= 0 && last <= frame && (frame - last) <= kFreeWalk
+                    && currentFrame_ == frame && !impl_->decoderFullyDrained
+                    && !impl_->drainPacketSent;
+    return !cheap;
+#else
+    Q_UNUSED(frame);
+    return false;
+#endif
+}
+
 bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFrame, QString& error, RequestMode mode,
-                                       bool keyframeLand, long long keyframeFloor) {
+                                       bool keyframeLand, long long keyframeFloor,
+                                       bool forceDecode) {
 #ifdef TRACE_WITH_FFMPEG
     // The keyframe landing is a drag-preview behaviour and nothing else may
     // inherit it: Step is the exact-landing contract (delta 0), Playback is the
@@ -2626,7 +2646,7 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
     // deliberately excluded: it must keep advancing the decoder rather than
     // being served from behind.
     const bool randomAccess = (mode != RequestMode::Playback) && !requestIsSequentialForward;
-    if ((requestIsBackward || randomAccess) && tryReverseCache(frameIndex)) {
+    if (!forceDecode && (requestIsBackward || randomAccess) && tryReverseCache(frameIndex)) {
         updatePerfStats();
         return true;
     }
@@ -3003,6 +3023,7 @@ bool VideoDecoderFFmpeg::decodeFrameAt(long long frameIndex, VideoFrame& outFram
     Q_UNUSED(mode);
     Q_UNUSED(keyframeLand);
     Q_UNUSED(keyframeFloor);
+    Q_UNUSED(forceDecode);
     error = "FFmpeg support not enabled at build time.";
     return false;
 #endif

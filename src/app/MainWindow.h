@@ -1642,12 +1642,52 @@ private:
     // Which gesture is outstanding matters, because each has a different thing
     // to do once the frame is on screen: a release restores the play intent, a
     // step reverts the playhead if the decode failed, a press does neither.
-    enum class LandingKind { None, ScrubPress, ScrubRelease, Step };
+    //
+    // PlayStart is the pre-roll: Play was pressed with the decoder somewhere
+    // other than the playhead, and the run starts when this lands. See
+    // beginPlayStartPreroll().
+    enum class LandingKind { None, ScrubPress, ScrubRelease, Step, PlayStart };
     // Post the exact frame to the worker. Returns true if it was posted, in
     // which case the caller returns and the completion runs from
     // onScrubResult(); false means the synchronous landing must be taken, which
     // is every non-video path, a storage-busy re-entry, and TRACE_ASYNC_LANDING=0.
-    bool requestExactFrameAsync(long long frame, int direction, LandingKind kind);
+    bool requestExactFrameAsync(long long frame, int direction, LandingKind kind,
+                                bool forceDecode = false);
+
+    // THE PLAY-START PRE-ROLL. Ordinary playback decodes on this thread, and
+    // its first tick pays for wherever the decoder was left: after a
+    // cache-served step or landing that is a seek and a GOP walk INSIDE the
+    // tick handler, with the audio it has just started running on without it.
+    // When the decoder says the first tick would not be cheap
+    // (VideoDecoderFFmpeg::playbackStartNeedsPreroll), the playhead frame is
+    // decoded on the worker first -- for real, never from the cache -- and the
+    // run's audio and timeline start when it lands. Same walk, same frames,
+    // off the UI thread and in front of the clock instead of behind it.
+    //
+    // Returns true if a pre-roll was posted, in which case startPlaybackRun()
+    // returns and finishPlayStartPreroll() completes the start.
+    // TRACE_ASYNC_PLAYSTART=0 restores the synchronous start.
+    bool beginPlayStartPreroll(int direction);
+    void finishPlayStartPreroll();
+    // "A run is starting", so the intent is part of it: K during a pre-roll
+    // clears the intent and leaves the landing to finish as a plain re-landing,
+    // and the Space after that K has to START playback rather than be read as
+    // a pause of a run that no longer exists.
+    bool playStartPending() const {
+        return userPlayIntent_ && landingPending_ && landingKind_ == LandingKind::PlayStart;
+    }
+    // Set for the duration of the startPlaybackRun() that follows a pre-roll,
+    // so one start pre-rolls at most once: a decode that failed must fall
+    // through to the synchronous start and its own error handling rather than
+    // ask again for ever.
+    bool playStartPrerolled_ = false;
+    // A pre-roll was superseded by something that did not end the run. See
+    // resumeStrandedPlayStart().
+    bool playStartStranded_ = false;
+    void resumeStrandedPlayStart();
+    long long playStartPrerolls_ = 0;
+    double playStartPrerollMs_ = 0.0;
+    double playStartPrerollMaxMs_ = 0.0;
     // Present the landed frame and run whatever the gesture owed. Called from
     // the onScrubResult drain loop; the reclaim and the completion action run
     // after the loop, because reclaimDecoder() clears the result queue it is
