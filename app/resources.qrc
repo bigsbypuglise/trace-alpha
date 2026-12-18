@@ -15,10 +15,10 @@
     spec phase 5 neither of those is embedded any more.
   -->
   <qresource prefix="/icons">
-    <file alias="trace-16.png">../assets/branding/app-icon/png/windows/trace-16.png</file>
-    <file alias="trace-32.png">../assets/branding/app-icon/png/windows/trace-32.png</file>
-    <file alias="trace-48.png">../assets/branding/app-icon/png/windows/trace-48.png</file>
-    <file alias="trace-256.png">../assets/branding/app-icon/png/windows/trace-256.png</file>
+    <file alias="trace-16.png">../assets/branding/app-icon-v2/png/windows/trace-16.png</file>
+    <file alias="trace-32.png">../assets/branding/app-icon-v2/png/windows/trace-32.png</file>
+    <file alias="trace-48.png">../assets/branding/app-icon-v2/png/windows/trace-48.png</file>
+    <file alias="trace-256.png">../assets/branding/app-icon-v2/png/windows/trace-256.png</file>
   </qresource>
 
   <!--

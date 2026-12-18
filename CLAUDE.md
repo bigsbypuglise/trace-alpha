@@ -2750,6 +2750,32 @@ difference between deriving and duplicating, and it is the only case that would 
 old version. It also closed a recorded soft spot: the state-suffix test strips the size first
 now, so `play-hover-24.png` fails where it previously only warned.
 
+**THE APP ICON IS v2 AS OF 2026-12-18 (branch `branding/app-icon-v2`): the play
+triangle alone on a transparent background, no tile.** `app/trace.rc` and the four
+`/icons` entries in `app/resources.qrc` read `assets/branding/app-icon-v2/`; the aliases
+are unchanged, so `src/main.cpp` did not move. **v1 stays in `assets/branding/app-icon/`
+for rollback AND IS STILL THE HOME OF THE macOS FILES** (`trace.icns`, `png/macos`) — the
+v2 package is Windows-only. The untouched delivery is
+`assets/source/trace-app-icon-v2/trace-app-icon-v2.zip`. Rollback is those two files
+pointed back.
+
+- **`verify_trace_assets.py --app-icon` FOLLOWS THE FOLDER `trace.rc` NAMES NOW.** It
+  hard-coded `branding/app-icon`, so with v2 shipping it would have gone on passing a
+  folder nothing loads. It also **reads the images inside the `.ico`** (the `.rc` proves
+  the file is named, not what it holds) and says where it checked the macOS set. v2's
+  `.ico` holds 16, 20, 24, 32, 40, 48, 64, 96, 128 and 256. **Proven able to fail**: the v1
+  `.ico` dropped into a staging copy fails on the missing 64, and a 48px PNG named `-40`
+  fails on its size.
+- **Verified in the built binary, then on screen.** All ten `.ico` payloads and the four
+  window-icon PNGs are in `Trace.exe` by byte search and none of v1's are. Title bar,
+  taskbar, Alt-Tab and Explorer (on a path Explorer had never shown, so not its cache) all
+  show the triangle. The captures are NOT committed: an Explorer window and a taskbar are
+  the owner's folders and apps. **With no tile behind it the icon depends on the
+  background**: at 16px its opaque pixels differ from a dark taskbar (#202020) by a
+  median luma of 70 (minimum 36) and from a light one (#F3F3F3) by 141 (minimum 98).
+- **The v2 SVG uses `mix-blend-mode: screen`.** Re-export it with a browser engine; do
+  not load it at runtime and do not expect resvg or QtSvg to match it.
+
 **THE 260817 UI v2 ASSET SWAP IS IN (2026-08-17, three commits), AND THE REDESIGN IT PREVIEWS
 IS NOT STARTED.** The owner's UI roadmap is annotated at `docs/ui-redesign-roadmap.md` — read
 it before any UI work. The delivered package is committed untouched at

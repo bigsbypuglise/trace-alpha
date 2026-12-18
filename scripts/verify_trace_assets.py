@@ -33,10 +33,12 @@ Usage:
 With no arguments it checks the repo's own assets/ against the repo's own contract, which
 is what CI runs. Pass a directory to check a staging folder laid out the same way.
 
-    --app-icon    also check the app-icon files that are NOT embedded (macOS renditions,
-                  the extra Windows sizes, the .icns and the SVG masters). These are a
-                  delivery convention, not a build contract -- nothing reads them at
-                  build time -- so they are listed here and are off by default.
+    --app-icon    also check the app-icon files that are NOT embedded (the extra Windows
+                  sizes, the SVG master, the images INSIDE the .ico, and the macOS set).
+                  These are a delivery convention, not a build contract -- nothing reads
+                  them at build time -- so they are listed here and are off by default.
+                  The folder checked is the one app/trace.rc names, so a second icon
+                  package beside the first is followed rather than ignored.
     --strict      unexpected files in the interface folders are failures, not warnings.
                   The .qrc's own comment states that assets/interface/ carries the SVG
                   masters plus exactly the PNGs it embeds and nothing else, so this is
@@ -69,15 +71,20 @@ STATE_SUFFIXES = ["-hover", "-pressed", "-disabled", "-active", "-focus", "-norm
 # --app-icon and deliberately NOT presented as derived, because there is nothing to derive
 # them from: the .qrc embeds four Windows PNGs and trace.rc names the .ico, and everything
 # below that is convention.
-UNEMBEDDED_APP_ICON_PNGS = {
-    "windows": [24, 64],
-    "macos": [16, 32, 64, 128, 256, 512, 1024],
-}
-UNEMBEDDED_APP_ICON_OTHER = [
-    "trace.icns",
-    "svg/trace-windows.svg",
-    "svg/trace-macos.svg",
-]
+#
+# WHICH FOLDER is derived, though: it is the folder of the .ico that trace.rc names. It
+# used to be the literal "branding/app-icon", which meant a v2 package beside it could be
+# shipped by the build while this check went on passing the v1 folder nothing loads.
+UNEMBEDDED_WINDOWS_PNGS = [24, 64]
+# The images Windows actually asks an .ico for: small and large icons at 100% and 150%,
+# the Alt-Tab and taskbar sizes, and the 256 Explorer uses for large thumbnails.
+REQUIRED_ICO_SIZES = [16, 24, 32, 48, 64, 256]
+# The macOS set. A Windows-only icon package carries none of it, so it is looked for in
+# the .rc's folder first and in the original branding/app-icon otherwise -- see
+# check_unembedded_app_icon.
+MACOS_PNGS = [16, 32, 64, 128, 256, 512, 1024]
+MACOS_OTHER = ["trace.icns", "svg/trace-macos.svg"]
+LEGACY_APP_ICON_DIR = Path("branding") / "app-icon"
 
 SIZE_SUFFIX = re.compile(r"^(?P<base>.+)-(?P<size>\d+)$")
 
@@ -253,32 +260,134 @@ def check(
     return errors, warnings, len(wanted)
 
 
-def check_unembedded_app_icon(delivery: Path, use_pillow: bool) -> list[str]:
+def ico_images(path: Path) -> list[tuple[int, int, tuple[int, int] | None]] | None:
+    """The images inside an .ico: (directory width, directory height, PNG payload size).
+
+    The third term is the size the PNG payload itself declares, or None for a BMP payload.
+    Directory and payload are read separately for the reason split_size() gives: a claim
+    and the pixels have to come from different places or comparing them proves nothing.
+    Returns None when the file is not a readable icon at all.
+    """
+    try:
+        data = path.read_bytes()
+        reserved, kind, count = struct.unpack_from("<HHH", data, 0)
+        if reserved != 0 or kind != 1 or count == 0:
+            return None
+        out = []
+        for i in range(count):
+            w, h, _colors, _res, _planes, _bpp, size, offset = struct.unpack_from(
+                "<BBBBHHII", data, 6 + 16 * i
+            )
+            w = w or 256   # a zero byte means 256
+            h = h or 256
+            payload = data[offset:offset + size]
+            if len(payload) != size:
+                return None
+            inner = None
+            if payload[:8] == b"\x89PNG\r\n\x1a\n" and payload[12:16] == b"IHDR":
+                inner = struct.unpack(">II", payload[16:24])
+            out.append((w, h, inner))
+        return out
+    except Exception:
+        return None
+
+
+def app_icon_dir(delivery: Path, repo_assets: Path, required: list[Path]) -> Path | None:
+    """The delivery folder holding the .ico that trace.rc names, or None."""
+    for abs_path in required:
+        if abs_path.suffix.lower() != ".ico":
+            continue
+        try:
+            return delivery / abs_path.relative_to(repo_assets).parent
+        except ValueError:
+            return None
+    return None
+
+
+def check_unembedded_app_icon(
+    delivery: Path, repo_assets: Path, required: list[Path], use_pillow: bool
+) -> tuple[list[str], list[str]]:
     errors: list[str] = []
-    base = delivery / "branding" / "app-icon"
+    notes: list[str] = []
+
+    base = app_icon_dir(delivery, repo_assets, required)
+    if base is None:
+        return ["trace.rc names no .ico under assets/, so there is no app icon to check"], notes
+    shown = base.relative_to(delivery).as_posix()
     if not base.is_dir():
-        return [f"missing directory: branding/app-icon"]
+        return [f"missing directory: {shown}"], notes
+    notes.append(f"folder trace.rc names: {shown}")
 
-    for rel in UNEMBEDDED_APP_ICON_OTHER:
-        if not (base / rel).is_file():
-            errors.append(f"missing app icon file: branding/app-icon/{rel}")
+    def check_png(p: Path, size: int) -> None:
+        rel = p.relative_to(delivery).as_posix()
+        if not p.is_file():
+            errors.append(f"missing app icon PNG: {rel}")
+            return
+        dims = png_size(p, use_pillow)
+        if dims is None:
+            errors.append(f"unreadable PNG: {rel}")
+        elif dims != (size, size):
+            errors.append(
+                f"wrong size: {rel} is {dims[0]}x{dims[1]}, "
+                f"but its name claims {size}x{size}"
+            )
 
-    for platform, sizes in UNEMBEDDED_APP_ICON_PNGS.items():
-        for size in sizes:
-            p = base / "png" / platform / f"trace-{size}.png"
-            rel = f"branding/app-icon/png/{platform}/trace-{size}.png"
-            if not p.is_file():
-                errors.append(f"missing app icon PNG: {rel}")
-                continue
-            dims = png_size(p, use_pillow)
-            if dims is None:
-                errors.append(f"unreadable PNG: {rel}")
-            elif dims != (size, size):
+    # The Windows set, in the folder the build reads.
+    for size in UNEMBEDDED_WINDOWS_PNGS:
+        check_png(base / "png" / "windows" / f"trace-{size}.png", size)
+    # Every other PNG that is there must also be the size its name claims. A package is
+    # free to carry more sizes than the list above; it is not free to mislabel one.
+    extra = 0
+    for p in sorted((base / "png").rglob("trace-*.png")) if (base / "png").is_dir() else []:
+        _, claimed = split_size(p.stem)
+        if claimed is None or (p.parent.name == "windows" and claimed in UNEMBEDDED_WINDOWS_PNGS):
+            continue
+        check_png(p, claimed)
+        extra += 1
+    notes.append(f"{extra} further PNG renditions size-checked")
+
+    svgs = sorted((base / "svg").glob("*.svg")) if (base / "svg").is_dir() else []
+    if not svgs:
+        errors.append(f"missing app icon SVG master: {shown}/svg/*.svg")
+
+    # The .ico itself. The .rc proves it is NAMED; this is what proves it holds the
+    # images Windows will ask it for, at the sizes its own directory claims.
+    ico = base / "trace.ico"
+    images = ico_images(ico) if ico.is_file() else None
+    if images is None:
+        errors.append(f"unreadable or missing icon: {shown}/trace.ico")
+    else:
+        have = sorted({w for w, h, _ in images if w == h})
+        notes.append("trace.ico holds " + ", ".join(str(n) for n in have))
+        for need in REQUIRED_ICO_SIZES:
+            if need not in have:
+                errors.append(f"{shown}/trace.ico has no {need}x{need} image")
+        for w, h, inner in images:
+            if inner is not None and inner != (w, h):
                 errors.append(
-                    f"wrong size: {rel} is {dims[0]}x{dims[1]}, "
-                    f"but its name claims {size}x{size}"
+                    f"{shown}/trace.ico lists a {w}x{h} image whose payload is "
+                    f"{inner[0]}x{inner[1]}"
                 )
-    return errors
+
+    # The macOS set. In the .rc's folder when that folder carries one; otherwise in the
+    # original branding/app-icon, which is where it stays when a Windows-only package
+    # takes over the Windows build. Reported either way, so "checked" cannot quietly
+    # mean "checked somewhere else".
+    mac = base
+    if not (mac / "trace.icns").is_file() and not (mac / "png" / "macos").is_dir():
+        mac = delivery / LEGACY_APP_ICON_DIR
+    mac_shown = mac.relative_to(delivery).as_posix()
+    if not mac.is_dir():
+        notes.append("no macOS set anywhere (nothing checked for macOS)")
+    else:
+        notes.append(f"macOS set checked in: {mac_shown}")
+        for rel in MACOS_OTHER:
+            if not (mac / rel).is_file():
+                errors.append(f"missing app icon file: {mac_shown}/{rel}")
+        for size in MACOS_PNGS:
+            check_png(mac / "png" / "macos" / f"trace-{size}.png", size)
+
+    return errors, notes
 
 
 def main() -> int:
@@ -336,8 +445,12 @@ def main() -> int:
     errors, warnings, embedded_count = check(
         delivery, repo_assets, required, args.strict, not args.no_pillow
     )
+    icon_notes: list[str] = []
     if args.app_icon:
-        errors += check_unembedded_app_icon(delivery, not args.no_pillow)
+        icon_errors, icon_notes = check_unembedded_app_icon(
+            delivery, repo_assets, required, not args.no_pillow
+        )
+        errors += icon_errors
 
     reader = "PNG header" if args.no_pillow else "Pillow (or PNG header)"
     print(f"Trace asset check - {delivery}")
@@ -346,6 +459,8 @@ def main() -> int:
     print(f"  derived:   {embedded_count} embedded files, plus their SVG masters")
     if args.app_icon:
         print("  app icon:  unembedded delivery set included")
+        for note in icon_notes:
+            print(f"             {note}")
     if args.strict:
         print("  strict:    unexpected files are failures")
     print(f"  sizes via: {reader}")

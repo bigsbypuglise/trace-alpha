@@ -7,8 +7,11 @@ named for what it does in the app.**
 ```
 assets/
 ├── branding/
-│   └── app-icon/       trace.ico, trace.icns, the png/{windows,macos} sets
-│                       and the two svg masters
+│   ├── app-icon-v2/    WHAT THE WINDOWS BUILD READS: trace.ico, png/windows
+│   │                   and the svg master. The play triangle on alpha, no
+│   │                   tile. Windows-only — it carries no macOS files.
+│   └── app-icon/       v1 (the tiled icon). Kept for rollback, and still the
+│                       home of trace.icns and the png/macos set
 ├── interface/
 │   ├── transport/      play, pause, rewind, fast-forward
 │   ├── window/         fullscreen-enter, fullscreen-exit
@@ -34,6 +37,22 @@ its behaviour**. That naming is not cosmetic — it is the same rule spec phase 
 applied to the artwork itself: a control's icon has to mean what the control
 does. The package's `transport_scan_reverse` / `transport_scan_forward` are
 `rewind` / `fast-forward` here, because that is the job they are drawn for.
+
+## Which app icon the build uses
+
+`app/trace.rc` names the `.ico` and `app/resources.qrc` names the four window-icon
+PNGs; both point at `branding/app-icon-v2/`. Rolling back to v1 is those two
+files pointed back at `branding/app-icon/` — the aliases in the `.qrc` are the
+same, so no source changes. The untouched v2 delivery is
+`source/trace-app-icon-v2/trace-app-icon-v2.zip`.
+
+The v2 SVG master uses `mix-blend-mode: screen`. Re-export it with a browser
+engine; it is not something Qt's SVG module renders correctly, and the app does
+not link that module anyway.
+
+`python scripts/verify_trace_assets.py --app-icon` follows the folder the `.rc`
+names, reads the images inside the `.ico`, and checks the macOS set where it
+lives.
 
 ## What is in a working copy, and what is not
 
