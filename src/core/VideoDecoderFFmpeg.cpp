@@ -1098,6 +1098,14 @@ void VideoDecoderFFmpeg::close() {
     impl_->seekTargetFrame = -1;
     impl_->reverseCache.clear();
     impl_->reverseCacheBytes = 0;
+    // CLOSE MEDIA RELEASES THE CONVERSION POOL TOO. The pool is sized to cover a
+    // full cache (up to 132 buffers), and it was only ever emptied part-way
+    // through the NEXT open -- so Close Media left the process holding ~600 MB
+    // of buffers for a file that was no longer open, and a file change carried
+    // the outgoing pool through the incoming file's open. A buffer the viewer
+    // still shows is a shared_ptr and outlives this. Found by the long-session
+    // leg's "closed" sample (756 MB private with nothing open).
+    impl_->convertPool.clear();
 #endif
     currentFrame_ = -1;
     lastRequestAbandoned_ = false;
