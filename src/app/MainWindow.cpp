@@ -725,6 +725,56 @@ bool deadlineScheduleEnabled() {
     return on;
 }
 
+// THE A/V LOCK: with sound driving, the tick GRID follows the audio clock
+// instead of the audio clock being rounded onto a free-running grid.
+//
+// GATE E made the wake an absolute deadline on the wall clock, and the audio
+// path then asks, at each wake, "which frame is the sound at" and rounds. Two
+// clocks, one rounding: the answer is stable only while the wake happens to
+// sit away from the half-frame boundary, and where it sits is decided by when
+// Play was pressed. Every audio-mastered run measured before this started the
+// same way -- one frame presented on the wall clock while the device primed,
+// then a HELD frame when the audio clock arrived a frame and a third behind
+// it: a doubled 83ms gap at presented-frame 2 of every play-start, on every
+// file with a track and on no file without one.
+//
+// The lock is the ordinary answer: present one frame per wake, and discipline
+// WHEN the wake happens by the measured error, a bounded fraction of a frame
+// per tick. A frame is held or skipped only when the error is gross -- a real
+// stall or a source that cannot keep up -- which is what those two mechanisms
+// were always for. And the run does not present on the wall clock while the
+// device is still priming; it waits for the sound, bounded, so picture and
+// sound start together rather than the picture starting and then waiting.
+//
+// It needs the deadline schedule (the grid is what it moves), so the
+// TRACE_DEADLINE_SCHED=0 control keeps the old rounding. TRACE_AV_LOCK=0 is
+// the control for this alone, and the rollback.
+bool avLockEnabled() {
+    static const bool on = [] { return qgetenv("TRACE_AV_LOCK") != "0"; }();
+    return on && deadlineScheduleEnabled();
+}
+
+// How long a run may hold its first frame waiting for the audio device to
+// start making sound (TRACE_AV_PRIME_HOLD_MS, default 0 = do not wait).
+//
+// Both answers remove the doubled frame; they differ in what the first half
+// second looks like. WAITING starts the picture with the sound: measured, the
+// first frame moves ~107ms after Play instead of ~60ms, and from there picture
+// and sound are locked. NOT WAITING starts the picture at once, ~45ms ahead of
+// its sound, and the lock closes that lead by slowing the first dozen frames by
+// up to 8% each -- no frame is held or repeated either way. The default is the
+// one that keeps Play immediate; the other is one variable away for a hand to
+// judge, and is bounded so a device that never reports ready cannot freeze the
+// picture.
+double avPrimeHoldMs() {
+    static const double ms = [] {
+        bool ok = false;
+        const int v = qEnvironmentVariableIntValue("TRACE_AV_PRIME_HOLD_MS", &ok);
+        return ok ? static_cast<double>(std::clamp(v, 0, 500)) : 0.0;
+    }();
+    return ms;
+}
+
 // When a handler overran the frame period, re-arm at once instead of waiting for
 // the next grid slot. Default ON; TRACE_SCHED_FREERUN_LATE=0 restores the pure
 // grid rephase and is the control for every figure below.
@@ -1278,6 +1328,36 @@ MainWindow::MainWindow() {
         audioClockPriming_ = audioDriving_ && audio_.isPlaying()
                           && !audio_.ended() && !audio_.clockReady();
 
+        // WAIT FOR THE SOUND, BOUNDED. While the device is priming it has made
+        // no sound, so a frame presented now is presented ahead of its audio
+        // and the run then has to hold one to let the sound catch up -- the
+        // doubled gap at the head of every audio-mastered start. Holding HERE
+        // instead costs one tick of start latency and no irregular gap,
+        // because nothing has been presented yet.
+        //
+        // Bounded by wall time since the run began: a device that never
+        // reports ready must degrade to picture-on-the-wall-clock, exactly as
+        // before, never to a frozen picture -- the stalled-sink lesson that the
+        // watchdog below already records for the running case.
+        const double kMaxAudioPrimeHoldMs = avPrimeHoldMs();
+        if (kMaxAudioPrimeHoldMs > 0.0 && isVideo && avLockEnabled() && audioClockPriming_
+            && playbackFramesPresented_ == 0 && sessionClock_.isValid()
+            && static_cast<double>(sessionClock_.nsecsElapsed()) / 1'000'000.0
+                   < kMaxAudioPrimeHoldMs) {
+            ++audioPrimeHolds_;
+            // The accumulator keeps the time it was fed; it has no vote on when
+            // video presents (GATE E) and is capped below, so nothing banks.
+            playbackAccumulatorMs_ = 0.0;
+            // THE TIMELINE STARTS WHEN THE HOLD ENDS, NOT WHEN IT BEGAN. A held
+            // tick advances the grid slot and not the frame, so a timeline left
+            // anchored at the first held tick reads the run as `holds - 1`
+            // frames behind for its whole length, and the real-time drop then
+            // skips picture to catch up with a deficit that is this hold. Unset
+            // here, it is established by the first tick that presents.
+            presentEpochNs_ = -1;
+            return;
+        }
+
         if (isVideo) {
             // The short tick exists to land on each frame's due time, not to
             // present once per tick. Presenting per tick made the timer
@@ -1484,7 +1564,61 @@ MainWindow::MainWindow() {
                     "Audio clock stalled - playback continued without sync", 4000);
             }
 
-            const long long delta = audioFrame - beforeFrame;
+            long long delta = audioFrame - beforeFrame;
+
+            if (avLockEnabled() && presentPeriodNs_ > 0.0) {
+                // How far the sound is past the time of the frame this tick
+                // would present (beforeFrame + 1), in frames. Positive: the
+                // picture is late. Negative: it is early.
+                const double err = audioFramePos - static_cast<double>(beforeFrame + 1);
+                avLockErrFrames_ = err;
+                avLockErrMaxFrames_ = std::max(avLockErrMaxFrames_, std::abs(err));
+
+                // INSIDE THE BAND THE PICTURE ADVANCES ONE FRAME AND THE GRID
+                // MOVES. The band is asymmetric on purpose: late by a frame
+                // and a half is the point where the clock has genuinely run
+                // past a frame (the old rule skipped at half a frame, i.e. on
+                // rounding noise), and early by two is the point where waiting
+                // is the only honest thing left.
+                constexpr double kLateSkipFrames = 1.5;
+                constexpr double kEarlyHoldFrames = -2.0;
+                if (err > kEarlyHoldFrames && err < kLateSkipFrames) {
+                    // A bounded fraction of a frame per tick. 8% is below what
+                    // reads as a speed change and takes a full frame of error
+                    // out in about half a second at 24fps; the same constant
+                    // is the gain, so the approach is exponential and cannot
+                    // overshoot. The epoch moves, not the period: every
+                    // deadline after this one moves with it, which is what
+                    // keeps the grid a grid.
+                    constexpr double kAvLockGain = 0.08;
+                    const double step = std::clamp(kAvLockGain * err, -kAvLockGain, kAvLockGain);
+                    presentEpochNs_ -= static_cast<qint64>(std::llround(step * presentPeriodNs_));
+                    // A NEGATIVE EPOCH MEANS "NO TIMELINE" EVERYWHERE ELSE, and
+                    // the epoch starts only one tick above zero -- so a device
+                    // clock running a few ppm fast, which this loop must follow
+                    // for the length of the run, would walk it through the
+                    // sentinel and silently re-anchor the timeline. Re-based by
+                    // whole periods instead: deadline(slot) = epoch + slot x
+                    // period and due = anchor + (now - epoch) / period are both
+                    // unchanged when the three move together.
+                    if (presentEpochNs_ < 0 && presentPeriodNs_ > 0.0) {
+                        const long long k = static_cast<long long>(std::ceil(
+                            static_cast<double>(-presentEpochNs_) / presentPeriodNs_)) + 1;
+                        presentEpochNs_ += static_cast<qint64>(
+                            std::llround(static_cast<double>(k) * presentPeriodNs_));
+                        presentSlot_ -= k;
+                        presentAnchorFrame_ += k;
+                    }
+                    delta = 1;
+                } else if (err <= kEarlyHoldFrames) {
+                    delta = 0;
+                } else {
+                    // Late past the band: catch up by the whole frames the
+                    // clock is ahead, through the bounded skip below.
+                    delta = 1 + static_cast<long long>(std::floor(err + 0.5));
+                }
+            }
+
             if (delta <= 0) {
                 // Sound has not reached the next frame yet. Hold the current
                 // frame and take no decode step: requesting the same index in
@@ -8384,6 +8518,8 @@ void MainWindow::beginPlaybackTimeline() {
     lastDriftMs_ = 0.0;
     lastAvSyncMs_ = maxAvSyncMs_ = 0.0;
     audioRepeatedFrames_ = audioSkippedFrames_ = 0;
+    audioPrimeHolds_ = 0;
+    avLockErrFrames_ = avLockErrMaxFrames_ = 0.0;
     playbackDroppedFrames_ = playbackDropTicks_ = maxDropRun_ = 0;
     seqSkippedFrames_ = seqSkipTicks_ = maxSeqSkipRun_ = 0;
     // The prefetch line takes the SAME run boundary as every cadence counter
@@ -11114,7 +11250,17 @@ void MainWindow::refreshHud(const QString& action) {
                     .arg(audioStats.sinkBufferBytes)
                     .arg(audioStats.sinkFreeBytes)
                     .arg(audioStats.sinkState)
-                    .arg(QString::number(audioStats.clockSeconds, 'f', 3));
+                    .arg(QString::number(audioStats.clockSeconds, 'f', 3))
+                  // The A/V lock, read back off the running build: `off` under
+                  // TRACE_AV_LOCK=0 (or without the deadline schedule), else
+                  // the loop's error at the last tick and the worst of the run
+                  // in FRAMES, and the ticks held at the start waiting for sound.
+                  + (avLockEnabled()
+                         ? QString(" | lock err %1f (max %2) prime %3")
+                               .arg(QString::number(avLockErrFrames_, 'f', 2))
+                               .arg(QString::number(avLockErrMaxFrames_, 'f', 2))
+                               .arg(audioPrimeHolds_)
+                         : QStringLiteral(" | lock off"));
 
             // Buffer geometry and clock-loop health. The startup churn was
             // caused by the device buffer being twice what the clock constants

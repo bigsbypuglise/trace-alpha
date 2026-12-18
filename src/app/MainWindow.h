@@ -1226,6 +1226,16 @@ private:
     double maxAvSyncMs_ = 0.0;
     long long audioRepeatedFrames_ = 0;  // clock did not advance a whole frame
     long long audioSkippedFrames_ = 0;   // clock ran past the next frame
+    // The A/V lock (TRACE_AV_LOCK, see avLockEnabled()). `audioPrimeHolds_`
+    // counts ticks held at the start of a run while the device had not yet
+    // made sound -- a start delay, deliberately NOT counted as a repeated
+    // frame, because nothing had been presented to repeat. `avLockErrFrames_`
+    // is the loop's own error term at the last tick: how far the audio clock
+    // was past the time of the frame being presented, in frames. Near zero is
+    // locked; its max is the worst sync the run saw.
+    long long audioPrimeHolds_ = 0;
+    double avLockErrFrames_ = 0.0;
+    double avLockErrMaxFrames_ = 0.0;
 
     // The audio clock is a control loop, so reading it used to step it: the HUD
     // and the tick both called the old mutating clockSeconds(), doubling the

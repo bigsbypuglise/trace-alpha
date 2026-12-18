@@ -378,6 +378,9 @@ int MainWindow::runPerfSelfTest(const QString& mediaPath, const QString& outPath
         o["shuttle_run"] = shuttleRunActive_;
         o["shuttle_starve"] = static_cast<qint64>(shuttleStarves_);
         o["audio_driving"] = audioDriving_;
+        o["audio_prime_holds"] = static_cast<qint64>(audioPrimeHolds_);
+        o["av_lock_err_frames"] = round3(avLockErrFrames_);
+        o["av_lock_err_max_frames"] = round3(avLockErrMaxFrames_);
         o["av_sync_max_ms"] = round3(maxAvSyncMs_);
         if (audio_.isPlaying()) {
             const auto as = audio_.stats();
