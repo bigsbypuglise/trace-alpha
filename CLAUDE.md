@@ -193,6 +193,59 @@ fault model, 0 at the 240Hz default with the thumb within 19px of the hand** (th
 window). Regression: `scrubbar.ps1` full-pool PASS on the fixed binary, `delta 0` everywhere —
 the change touches two read hooks and no decode, landing or scrub-chain path.
 
+**SHIPPED AS `v0.4.0-beta.3` (2026-12-18, owner instruction "Publish beta.3 now"; tag at
+`e1bd9c0`, run `50412245180` green, asset `trace-windows-x64.zip` 49.4 MB, prerelease at
+https://github.com/bigsbypuglise/trace-alpha/releases/tag/v0.4.0-beta.3).** An interface
+release: the vertical volume flyout and app icon v2 (the two blocks below; PRs #2 and #3,
+merged to `main` the same day on the owner's "lets lock in both"), plus the first release to
+carry the `TRACE_HWDEC=d3d11va` tester knob, on `main` since 2026-10-31. Version unchanged at
+`0.4.0`.
+
+- **THE PERFORMANCE INITIATIVE IS NOT IN IT.** PR #1 (`perf/playback-scrub-initiative`) is
+  still open and unmerged by owner choice — he was offered "merge it first" and chose to
+  publish without it. A trial merge onto the new `main` had no textual conflicts; **that
+  combination has never been built or tested.** So beta.3's known-gaps list still says
+  ~15 fps for multilayer DWAA and still carries the wrong-nominal-rate entry, both TRUE of
+  this build, and gains one entry for the one-frame stutter at the start of Play on files
+  with sound. **When PR #1 merges, the next release body must reword the first two and drop
+  the third** — the notes are right for beta.3 and will be wrong the moment that lands.
+- **Every verification step read individually on the TAG build**: `derived: 35 embedded
+  files` (33 + the two `volume-low` renditions) · `all DLLs import only Windows system
+  libraries` · **`avcodec resolved to D:/a/_temp/ffmin/out/lib/avcodec.lib`** ·
+  `OpenImageIO enabled (EXR reader) 3.1.14.0` + `OpenColorIO enabled 2.5.2` · `FFmpeg
+  detected` + `Audio dependencies detected` · `11 required files present, 118.5 MB total` ·
+  **`renderer=d3d11 fellback=0 planar=1`** (the hardware path) · `OK - 11 shapes x 4 scale
+  factors` · OCIO `version=2.5.2 ... moved=1` · `release ZIP: dist\trace-windows-x64.zip
+  (49.4 MB)`, matching the published asset (51,789,451 bytes). `VCPKG_PIN` unmoved at
+  `17f35ad2`. All four stage literals and `0.4.0` (UTF-16LE) confirmed in a local build of
+  the identical tree, with `0.3.0` and `0.2.0` absent, the probe proven on a known string
+  first.
+- **THREE GitHub-RUNNER NETWORK TIMEOUTS IN ONE DAY, NONE OF THEM THE CODE, and each looked
+  like a red build.** The icon branch: `Invoke-WebRequest` fetching the FFmpeg source hit its
+  1800 s timeout (`build-minimal-ffmpeg.ps1:91`). `main` after the merges: `pip` could not
+  clone the pinned `aqtinstall` commit, `Connection timed out after 300021 milliseconds`, at
+  the Qt install step. Both are unretried fetches that only run COLD, and `main`'s caches
+  expire after 7 days idle, so **every merge or release after a quiet period is a cold
+  ~45-minute run exposed to both.** Read the failed STEP before reading a red X as a fault:
+  steps 4 and 9 failing with everything after them skipped is infrastructure. **Not fixed**:
+  a retry in the FFmpeg script changes the ffmin cache key for every branch, and the moment
+  before a tag is the wrong time to edit the release pipeline. It is the cheapest CI
+  robustness item outstanding.
+- **WHAT TO DO WHEN A BRANCH'S OWN CI FAILS COLD FOR A REASON THAT IS NOT ITS CODE: build it
+  on a branch whose cache is warm.** The icon branch was merged into the volume branch (no
+  conflicts) and the pair went green in 4.4 minutes on that branch's cache, with `main`
+  then verified byte-identical to that tree (`git diff` empty) after both PRs merged. That
+  is a stronger statement than two separate greens, because it is the tree that shipped.
+- **THE TAG WAS PUSHED BEFORE `main`, ON PURPOSE.** The release body has to be in the tagged
+  commit, and a push to `main` cancels `main`'s in-flight run while a tag run cannot be
+  cancelled. So the notes were committed locally, the tag pushed alone, and `main` pushed
+  afterwards. For about half an hour the tag pointed at a commit not yet on `origin/main`;
+  that is harmless and is what kept the release build from depending on `main`'s.
+- **A MOUSE-DRIVEN HARNESS RUN WAS VOIDED BY THE OWNER'S OWN BROWSER**, the recorded
+  foreground trap again: `volumeflyout.ps1` failed six input checks at once (`thumb reads
+  -1`, `0 px differ from closed`) and read 15 of 15 two minutes later, with Chrome holding
+  the foreground in between. Six unrelated checks failing together is the harness's inputs.
+
 **THE VOLUME CONTROL IS THE VERTICAL FLYOUT AS OF 2026-12-18 (designer option 1a, owner
 decision; branch `ui/volume-flyout-1a`; record `docs/volume-flyout-1a.md` — read it before
 touching the volume control).** Hovering the speaker opens a 38x118 panel ABOVE it with the
